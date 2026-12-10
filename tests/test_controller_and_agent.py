@@ -1,0 +1,223 @@
+"""Unit tests for the remote desktop agent API and local controller client."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+try:
+    from fastapi.testclient import TestClient
+    from agent import app as agent_app_module
+
+    _FASTAPI_AVAILABLE = True
+    _FASTAPI_SKIP_REASON = ""
+except Exception as _exc:
+    TestClient = None  # type: ignore[assignment]
+    agent_app_module = None  # type: ignore[assignment]
+    _FASTAPI_AVAILABLE = False
+    _FASTAPI_SKIP_REASON = f"Local FastAPI/Starlette unavailable: {_exc}"
+
+from agent.config import AgentSettings
+from agent.desktop_info import collect_desktop_info
+from agent.stock_automation import read_cell_value
+from controller.client import RemoteDesktopClient, _load_dotenv_file, _save_users_outputs
+
+
+def _make_settings(tmp_dir: Path, api_key: str = "secret-key") -> AgentSettings:
+    logs_dir = tmp_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    return AgentSettings(
+        api_key=api_key,
+        exe_path=str(tmp_dir / "StockManagementSystem.exe"),
+        sms_user="",
+        sms_pass="",
+        host="127.0.0.1",
+        port=8765,
+        logs_dir=logs_dir,
+    )
+
+
+@unittest.skipUnless(_FASTAPI_AVAILABLE, _FASTAPI_SKIP_REASON)
+class TestAgentAPI(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.settings = _make_settings(Path(self.tmp.name))
+        agent_app_module.app.dependency_overrides[agent_app_module.get_settings] = (
+            lambda: self.settings
+        )
+        self.client = TestClient(agent_app_module.app)
+
+    def tearDown(self) -> None:
+        agent_app_module.app.dependency_overrides.clear()
+        self.tmp.cleanup()
+
+    def test_health_no_auth_required(self) -> None:
+        resp = self.client.get("/health")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {"status": "ok"})
+
+    def test_missing_or_invalid_api_key_rejected(self) -> None:
+        resp = self.client.get("/users")
+        self.assertEqual(resp.status_code, 401)
+        resp_bad = self.client.get("/users", headers={"X-API-Key": "wrong"})
+        self.assertEqual(resp_bad.status_code, 401)
+
+    def test_desktop_info_authorized(self) -> None:
+        fake_info = {"machine": {"hostname": "FOXIN-PC"}, "application": {}, "database": {}}
+        with patch("agent.app.collect_desktop_info", return_value=fake_info) as mock_info:
+            resp = self.client.get("/desktop-info", headers={"X-API-Key": "secret-key"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), fake_info)
+        mock_info.assert_called_once_with(self.settings)
+
+    def test_list_users_authorized(self) -> None:
+        fake_users = [{"UserID": "balaji", "UserName": "Shreeji Balaji"}]
+        with patch("agent.app.extract_users", return_value=fake_users) as mock_extract:
+            resp = self.client.get("/users?refresh=false", headers={"X-API-Key": "secret-key"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {"count": 1, "users": fake_users})
+        mock_extract.assert_called_once_with(self.settings, refresh=False)
+
+    def test_create_user_validation_and_dispatch(self) -> None:
+        bad = self.client.post(
+            "/users",
+            headers={"X-API-Key": "secret-key"},
+            json={
+                "user_id": "u1",
+                "user_name": "User One",
+                "password": "pw",
+                "enabled": "INVALID",
+            },
+        )
+        self.assertEqual(bad.status_code, 422)
+
+        expected = {"status": "created", "created": True, "verified": True}
+        with patch("agent.app.create_user", return_value=expected) as mock_create:
+            ok = self.client.post(
+                "/users",
+                headers={"X-API-Key": "secret-key"},
+                json={
+                    "user_id": "u1",
+                    "user_name": "User One",
+                    "password": "pw",
+                    "enabled": "Y",
+                    "role": "Normal",
+                    "email": "u1@example.com",
+                },
+            )
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(ok.json(), expected)
+        mock_create.assert_called_once()
+
+
+class TestControllerClient(unittest.TestCase):
+    def setUp(self) -> None:
+        captured: list[tuple[str, str, str | None, dict | None]] = []
+        self.captured = captured
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                captured.append(("GET", self.path, self.headers.get("X-API-Key"), None))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                if self.path.startswith("/users"):
+                    body = {"count": 1, "users": [{"UserID": "balaji"}]}
+                elif self.path == "/desktop-info":
+                    body = {"machine": {"hostname": "FOXIN-PC"}}
+                else:
+                    body = {"status": "ok"}
+                self.wfile.write(json.dumps(body).encode("utf-8"))
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                captured.append(("POST", self.path, self.headers.get("X-API-Key"), payload))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"status": "created"}).encode("utf-8"))
+
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        host, port = self.server.server_address
+        self.client = RemoteDesktopClient(f"http://{host}:{port}", api_key="test-key")
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_client_requests_and_outputs(self) -> None:
+        self.assertEqual(self.client.health(), {"status": "ok"})
+        self.assertEqual(self.client.desktop_info(), {"machine": {"hostname": "FOXIN-PC"}})
+        self.assertEqual(self.client.list_users()["count"], 1)
+        res = self.client.create_user(
+            user_id="new1",
+            user_name="New One",
+            password="pw",
+            enabled="Y",
+            role="Normal",
+        )
+        self.assertEqual(res, {"status": "created"})
+        self.assertEqual(self.captured[-1][0], "POST")
+        self.assertEqual(self.captured[-1][2], "test-key")
+        self.assertEqual(self.captured[-1][3]["user_id"], "new1")
+
+    def test_dotenv_and_save_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_file = tmp_path / ".env"
+            env_file.write_text('TEST_AGENT_KEY="abc123"\n', encoding="utf-8")
+            with patch.dict("os.environ", {}, clear=False):
+                _load_dotenv_file(env_file)
+                import os
+
+                self.assertEqual(os.environ.get("TEST_AGENT_KEY"), "abc123")
+
+            with patch("controller.client.OUTPUT_DIR", tmp_path / "output"):
+                _save_users_outputs([{"UserID": "balaji", "Enabled": "Y"}])
+                self.assertTrue((tmp_path / "output" / "users.json").exists())
+                self.assertTrue((tmp_path / "output" / "users.csv").exists())
+
+
+class TestAutomationHelpers(unittest.TestCase):
+    def test_read_cell_value_fallbacks(self) -> None:
+        class ValueCell:
+            class iface_value:
+                CurrentValue = "balaji"
+
+        class LegacyCell:
+            def legacy_properties(self):
+                return {"Value": "Administrator"}
+
+        class TextCell:
+            def window_text(self):
+                return "Y"
+
+        self.assertEqual(read_cell_value(ValueCell()), "balaji")
+        self.assertEqual(read_cell_value(LegacyCell()), "Administrator")
+        self.assertEqual(read_cell_value(TextCell()), "Y")
+
+    def test_collect_desktop_info_shape(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _make_settings(Path(tmp))
+            with patch("agent.desktop_info.find_app_pid", return_value=None):
+                with patch("agent.desktop_info._running_app_processes", return_value=[]):
+                    info = collect_desktop_info(settings)
+            self.assertIn("machine", info)
+            self.assertIn("application", info)
+            self.assertIn("database", info)
+            self.assertFalse(info["application"]["executable"]["exists"])
+
+
+if __name__ == "__main__":
+    unittest.main()
