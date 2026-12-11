@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import os
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -13,6 +14,15 @@ from typing import Any
 
 CONTROLLER_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = CONTROLLER_DIR.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from controller.portal_client import (
+    fetch_creation_request_detail,
+    list_creation_requests,
+    map_portal_request_to_agent_user,
+)
+
 OUTPUT_DIR = PROJECT_ROOT / "output"
 
 
@@ -108,6 +118,18 @@ def _save_users_outputs(users: list[dict[str, Any]]) -> None:
         writer.writerows(users)
 
 
+def _resolve_portal_creds(args: argparse.Namespace) -> tuple[str, str, str]:
+    login_url = (args.portal_url or os.getenv("PORTAL_LOGIN_URL", "")).strip()
+    username = (args.portal_user or os.getenv("PORTAL_USERNAME", "")).strip()
+    password = (args.portal_password or os.getenv("PORTAL_PASSWORD", "")).strip()
+    if not login_url or not username or not password:
+        raise SystemExit(
+            "PORTAL_LOGIN_URL, PORTAL_USERNAME, and PORTAL_PASSWORD are required "
+            "(pass flags or set them in controller/.env)."
+        )
+    return login_url, username, password
+
+
 def main() -> None:
     _load_dotenv_file(CONTROLLER_DIR / ".env")
 
@@ -122,16 +144,124 @@ def main() -> None:
     sub.add_parser("fetch-all", help="Fetch desktop info and all users into output/")
     sub.add_parser("dropdowns", help="Fetch valid User Master dropdown options")
 
-    p_create = sub.add_parser("create-user", help="Trigger remote user creation")
-    p_create.add_argument("--user-id", required=True)
-    p_create.add_argument("--user-name", required=True)
-    p_create.add_argument("--password", required=True)
+    p_portal = sub.add_parser(
+        "portal-requests",
+        help="List Creation requests from eAIMS MyRequest page",
+    )
+    p_portal.add_argument("--portal-url", default="")
+    p_portal.add_argument("--portal-user", default="")
+    p_portal.add_argument("--portal-password", default="")
+    p_portal.add_argument("--status-filter", default="All")
+    p_portal.add_argument("--show-browser", action="store_true")
+
+    p_create = sub.add_parser(
+        "create-user",
+        help="Fetch one Creation request from eAIMS portal (default) or use manual flags, then create user on agent",
+    )
+    p_create.add_argument("--portal-url", default="")
+    p_create.add_argument("--portal-user", default="")
+    p_create.add_argument("--portal-password", default="")
+    p_create.add_argument("--status-filter", default="All")
+    p_create.add_argument("--request-index", type=int, default=0)
+    p_create.add_argument("--sr-no", default=None)
+    p_create.add_argument(
+        "--default-password",
+        default=os.getenv("PORTAL_DEFAULT_USER_PASSWORD", "Test@123"),
+    )
+    p_create.add_argument(
+        "--email-domain",
+        default=os.getenv("PORTAL_EMAIL_DOMAIN", "serum.local"),
+    )
+    p_create.add_argument("--show-browser", action="store_true")
+    p_create.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Fetch and map the portal request without calling the desktop agent",
+    )
+    # Optional manual overrides (if provided, skips portal fetch unless --sr-no/--request-index)
+    p_create.add_argument("--user-id", default="")
+    p_create.add_argument("--user-name", default="")
+    p_create.add_argument("--password", default="")
     p_create.add_argument("--address", default="")
     p_create.add_argument("--email", default="")
-    p_create.add_argument("--enabled", default="Y", choices=["Y", "N"])
-    p_create.add_argument("--role", default="Administrator")
+    p_create.add_argument("--enabled", default="", choices=["", "Y", "N"])
+    p_create.add_argument("--role", default="")
 
     args = parser.parse_args()
+
+    if args.cmd == "portal-requests":
+        login_url, p_user, p_pass = _resolve_portal_creds(args)
+        rows = list_creation_requests(
+            login_url=login_url,
+            username=p_user,
+            password=p_pass,
+            status_filter=args.status_filter,
+            headless=not args.show_browser,
+        )
+        _save_json(OUTPUT_DIR / "portal_requests.json", rows)
+        print(json.dumps({"count": len(rows), "creation_requests": rows}, indent=2, ensure_ascii=False))
+        return
+
+    if args.cmd == "create-user" and not args.user_id:
+        login_url, p_user, p_pass = _resolve_portal_creds(args)
+        portal_req = fetch_creation_request_detail(
+            login_url=login_url,
+            username=p_user,
+            password=p_pass,
+            status_filter=args.status_filter,
+            request_index=args.request_index,
+            sr_no=args.sr_no,
+            headless=not args.show_browser,
+        )
+        _save_json(OUTPUT_DIR / "last_portal_request.json", portal_req)
+        mapped = map_portal_request_to_agent_user(
+            portal_req,
+            default_password=args.default_password,
+            email_domain=args.email_domain,
+        )
+        if args.user_name:
+            mapped["user_name"] = args.user_name
+        if args.password:
+            mapped["password"] = args.password
+        if args.address:
+            mapped["address"] = args.address
+        if args.email:
+            mapped["email"] = args.email
+        if args.enabled:
+            mapped["enabled"] = args.enabled
+        if args.role:
+            mapped["role"] = args.role
+
+        if args.dry_run:
+            safe_mapped = {**mapped, "password": "***"}
+            print(
+                json.dumps(
+                    {"portal_request": portal_req, "mapped_user": safe_mapped},
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return
+
+        if not args.url or not args.api_key:
+            raise SystemExit("AGENT_URL and AGENT_API_KEY are required in controller/.env.")
+        client = RemoteDesktopClient(base_url=args.url, api_key=args.api_key)
+        agent_res = client.create_user(**mapped)
+        safe_mapped = {**mapped, "password": "***"}
+        print(
+            json.dumps(
+                {
+                    "source": "eAIMS_portal",
+                    "sr_no": portal_req.get("summary_row", {}).get("sr_no"),
+                    "mapped_user": safe_mapped,
+                    "agent_response": agent_res,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return
+
     if not args.url:
         raise SystemExit("AGENT_URL is required (pass --url or set it in controller/.env).")
     if args.cmd != "health" and not args.api_key:
@@ -158,14 +288,16 @@ def main() -> None:
     elif args.cmd == "dropdowns":
         print(json.dumps(client.dropdowns(), indent=2))
     elif args.cmd == "create-user":
+        if not args.user_name or not args.password:
+            raise SystemExit("When using manual --user-id, --user-name and --password are also required.")
         res = client.create_user(
             user_id=args.user_id,
             user_name=args.user_name,
             password=args.password,
             address=args.address,
             email=args.email,
-            enabled=args.enabled,
-            role=args.role,
+            enabled=args.enabled or "Y",
+            role=args.role or "Administrator",
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
 

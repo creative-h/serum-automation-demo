@@ -26,6 +26,7 @@ from agent.config import AgentSettings
 from agent.desktop_info import collect_desktop_info
 from agent.stock_automation import read_cell_value
 from controller.client import RemoteDesktopClient, _load_dotenv_file, _save_users_outputs
+from controller.portal_client import map_portal_request_to_agent_user
 
 
 def _make_settings(tmp_dir: Path, api_key: str = "secret-key") -> AgentSettings:
@@ -217,6 +218,42 @@ class TestAutomationHelpers(unittest.TestCase):
             self.assertIn("application", info)
             self.assertIn("database", info)
             self.assertFalse(info["application"]["executable"]["exists"])
+
+    def test_map_portal_request_to_agent_user(self) -> None:
+        sample = {
+            "first_name": "Super",
+            "last_name": "Admin",
+            "employee_ad_id": "SuperAdmin   ",
+            "department": "Quality Control",
+            "job_location": "INDORE",
+            "approval_status": "Pending",
+            "systems": [{"system_role": "Admin"}],
+        }
+        mapped = map_portal_request_to_agent_user(
+            sample, default_password="pw1", email_domain="serum.local"
+        )
+        self.assertEqual(mapped["user_id"], "SuperAdmin")
+        self.assertEqual(mapped["user_name"], "Super Admin")
+        self.assertEqual(mapped["address"], "Quality Control, INDORE")
+        self.assertEqual(mapped["role"], "Administrator")
+        self.assertEqual(mapped["enabled"], "Y")
+        self.assertEqual(mapped["email"], "superadmin@serum.local")
+        self.assertEqual(mapped["password"], "pw1")
+
+        normal_sample = {
+            "first_name": "Riya",
+            "last_name": "Sharma",
+            "employee_ad_id": "NA",
+            "department": "NA",
+            "job_location": "PUNE",
+            "approval_status": "Rejected",
+            "systems": [{"system_role": "Operator"}],
+        }
+        mapped2 = map_portal_request_to_agent_user(normal_sample)
+        self.assertEqual(mapped2["user_id"], "riyasharma")
+        self.assertEqual(mapped2["address"], "PUNE")
+        self.assertEqual(mapped2["role"], "Normal")
+        self.assertEqual(mapped2["enabled"], "N")
 
 
 if __name__ == "__main__":

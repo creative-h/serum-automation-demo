@@ -6,3 +6,4 @@ agent/.env
 controller/.env
 agent/logs/
 output/
+debug.log

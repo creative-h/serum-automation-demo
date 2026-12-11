@@ -1,6 +1,6 @@
 # Serum Automation Demo — Stock Management Desktop Automation
 
-Remote desktop automation demo for **Serum** (`serum-automation-demo`). Eliminates manual copy-pasting over RDP by installing a one-time HTTP automation agent on the target desktop (`FOXIN-PC`) and controlling it remotely from your local workstation.
+Remote desktop automation demo for **Serum** (`serum-automation-demo`). Connects the **eAIMS** web portal (`http://185.131.55.105:8058/Login`) to the target Windows desktop (`FOXIN-PC`) so user creation requests can be fetched automatically via Playwright and created on **Stock Management System** without manual copy-pasting over RDP.
 
 ## Architecture
 
@@ -10,14 +10,15 @@ Remote desktop automation demo for **Serum** (`serum-automation-demo`). Eliminat
   - `GET /users` — Extracts all users from `User List` (`dataGridView1`)
   - `GET /users/dropdowns` — Reads valid `cmb_Enabled` and `cmb_Role` options
   - `POST /users` — Creates a new user in `User Master` (`frm_user`), dismisses popups, and verifies the record in `User List`
-- **`controller/`** (runs on your local machine with Python stdlib only—no extra packages required):
-  - `client.py` — Fetches desktop/app details and triggers remote user creation via `X-API-Key` auth
+- **`controller/`** (runs on your local controller machine):
+  - `portal_client.py` — Uses Playwright to log into eAIMS, open **My Request**, pick a **Creation** request, and map its fields (`Employee AD Id`, `First Name`, `Last Name`, `Department`, `Job Location`, `System Role`) to the desktop agent payload
+  - `client.py` — Orchestrates portal extraction + remote desktop agent calls via `X-API-Key` auth
 
 ---
 
 ## Step 1: One-Time Setup on Target Desktop (`FOXIN-PC`)
 
-1. Copy the `agent\` folder from this repository to `C:\DesktopAutomationPOC\agent` on `FOXIN-PC` (or clone the repo on `FOXIN-PC`).
+1. Copy the `agent\` folder (or clone this repository) to `C:\DesktopAutomationPOC\agent` on `FOXIN-PC`.
 2. Open **PowerShell** (as Administrator so the Windows Firewall rule can be added) inside your active RDP session on `FOXIN-PC`:
    ```powershell
    Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
@@ -34,22 +35,38 @@ Remote desktop automation demo for **Serum** (`serum-automation-demo`). Eliminat
 
 ---
 
-## Step 2: Run Remotely from Your Controller Machine
+## Step 2: Configure & Run on Your Controller Machine
 
-1. Copy `controller\.env.example` to `controller\.env` and fill in the IP address and API key from Step 1:
+1. Install Playwright and Chromium (once):
+   ```powershell
+   pip install -r controller/requirements.txt
+   playwright install chromium
+   ```
+2. Copy `controller\.env.example` to `controller\.env` and fill in your agent and portal settings:
    ```ini
    AGENT_URL=http://<FOXIN-PC-IP>:8765
    AGENT_API_KEY=<generated-key>
+   PORTAL_LOGIN_URL=http://185.131.55.105:8058/Login
+   PORTAL_USERNAME=SuperAdmin
+   PORTAL_PASSWORD=<portal-password>
+   PORTAL_DEFAULT_USER_PASSWORD=<default-password-for-created-users>
+   PORTAL_EMAIL_DOMAIN=serum.local
    ```
-2. Check connectivity:
+3. Check agent connectivity and fetch desktop/app details + existing users:
    ```powershell
    python controller/client.py health
-   ```
-3. Fetch **all desktop/application details + user list** into `output\desktop_info.json`, `output\users.json`, and `output\users.csv`:
-   ```powershell
    python controller/client.py fetch-all
    ```
-4. Trigger **new user creation** on the remote desktop directly from here:
+4. Preview **Creation** requests from eAIMS **My Request**:
    ```powershell
-   python controller/client.py create-user --user-id "testuser4" --user-name "Test User 4" --password "Test@123" --enabled "Y" --role "Normal" --email "test4@example.com"
+   python controller/client.py portal-requests
    ```
+5. Fetch one Creation request from eAIMS and create that user on the remote desktop agent:
+   ```powershell
+   python controller/client.py create-user
+   ```
+   Useful optional flags:
+   - `--dry-run` — Fetch and map the portal request without calling the agent
+   - `--request-index 1` or `--sr-no 2` — Pick a specific Creation request row
+   - `--show-browser` — Watch Chromium perform the login and request extraction
+   - `--user-id ... --user-name ... --password ...` — Manual override (skips portal)
