@@ -71,7 +71,7 @@ Remote desktop automation demo for **Serum** (`serum-automation-demo`). Connects
    - `--no-approve` — Fill the `/ITAdmin` UAM closure fields without clicking `Approve`
    - `--skip-close-uam` — Create the user on the desktop app without closing UAM
    - `--request-index 1` or `--sr-no 2` — Pick a specific Creation request row
-   - `--show-browser` — Watch Chromium perform the login, request extraction, and UAM closure
+   - `--headless` — Run Chromium in the background (by default the browser window opens visibly so you can watch every step)
    - `--user-id ... --user-name ... --password ...` — Manual override (skips portal)
 6. Or run only the UAM closure step on `/ITAdmin`:
    ```powershell

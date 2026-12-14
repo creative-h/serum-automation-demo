@@ -27,6 +27,10 @@ from controller.portal_client import (
 OUTPUT_DIR = PROJECT_ROOT / "output"
 
 
+def _log(msg: str) -> None:
+    print(f"[controller] {msg}", flush=True)
+
+
 def _load_dotenv_file(env_path: Path) -> None:
     if not env_path.exists():
         return
@@ -156,7 +160,8 @@ def main() -> None:
     p_portal.add_argument("--status-filter", default="All")
     p_portal.add_argument("--category", default="ALL")
     p_portal.add_argument("--pending-with", default="")
-    p_portal.add_argument("--show-browser", action="store_true")
+    p_portal.add_argument("--show-browser", action="store_true", help=argparse.SUPPRESS)
+    p_portal.add_argument("--headless", action="store_true", help="Run browser in background without showing window")
 
     p_create = sub.add_parser(
         "create-user",
@@ -179,7 +184,8 @@ def main() -> None:
         "--email-domain",
         default=os.getenv("PORTAL_EMAIL_DOMAIN", "serum.local"),
     )
-    p_create.add_argument("--show-browser", action="store_true")
+    p_create.add_argument("--show-browser", action="store_true", help=argparse.SUPPRESS)
+    p_create.add_argument("--headless", action="store_true", help="Run browser in background without showing window")
     p_create.add_argument(
         "--dry-run",
         action="store_true",
@@ -231,7 +237,8 @@ def main() -> None:
     p_close.add_argument("--action-date", default="")
     p_close.add_argument("--remarks", default="")
     p_close.add_argument("--no-approve", action="store_true")
-    p_close.add_argument("--show-browser", action="store_true")
+    p_close.add_argument("--show-browser", action="store_true", help=argparse.SUPPRESS)
+    p_close.add_argument("--headless", action="store_true", help="Run browser in background without showing window")
 
     args = parser.parse_args()
 
@@ -245,7 +252,7 @@ def main() -> None:
             status_filter=args.status_filter,
             category_filter=args.category,
             pending_with_filter=args.pending_with,
-            headless=not args.show_browser,
+            headless=args.headless,
         )
         _save_json(OUTPUT_DIR / "portal_requests.json", rows)
         print(json.dumps({"source": args.source, "count": len(rows), "creation_requests": rows}, indent=2, ensure_ascii=False))
@@ -263,7 +270,7 @@ def main() -> None:
             pending_with_filter=args.pending_with,
             request_index=args.request_index,
             sr_no=args.sr_no,
-            headless=not args.show_browser,
+            headless=args.headless,
         )
         _save_json(OUTPUT_DIR / "last_portal_request.json", portal_req)
         mapped = map_portal_request_to_agent_user(
@@ -298,7 +305,9 @@ def main() -> None:
         if not args.url or not args.api_key:
             raise SystemExit("AGENT_URL and AGENT_API_KEY are required in controller/.env.")
         client = RemoteDesktopClient(base_url=args.url, api_key=args.api_key)
+        _log(f"Creating user {mapped['user_id']!r} ({mapped['user_name']!r}) on desktop agent {args.url} ...")
         agent_res = client.create_user(**mapped)
+        _log(f"Desktop agent response: status={agent_res.get('status')!r}, verified={agent_res.get('verified')}")
         safe_mapped = {**mapped, "password": "***"}
 
         uam_result: dict[str, Any]
@@ -325,7 +334,7 @@ def main() -> None:
                 action_date=args.action_date,
                 remarks=args.remarks,
                 submit_approve=not args.no_approve,
-                headless=not args.show_browser,
+                headless=args.headless,
             )
         else:
             uam_result = {
@@ -368,7 +377,7 @@ def main() -> None:
             action_date=args.action_date,
             remarks=args.remarks,
             submit_approve=not args.no_approve,
-            headless=not args.show_browser,
+            headless=args.headless,
         )
         print(json.dumps(uam_res, indent=2, ensure_ascii=False))
         return

@@ -8,6 +8,10 @@ from typing import Any
 from urllib.parse import urlsplit
 
 
+def _log(msg: str) -> None:
+    print(f"[portal] {msg}", flush=True)
+
+
 def _portal_base_url(login_url: str) -> str:
     parts = urlsplit(login_url.strip())
     return f"{parts.scheme}://{parts.netloc}"
@@ -65,7 +69,9 @@ def map_portal_request_to_agent_user(
 
 
 def _login_to_portal(page: Any, login_url: str, username: str, password: str) -> None:
+    _log(f"Navigating to {login_url} ...")
     page.goto(login_url, wait_until="domcontentloaded", timeout=30000)
+    _log(f"Signing in as {username!r} ...")
     page.fill("#txtlusrid", username)
     page.fill("#txtlpwd", password)
     page.click("#btn_llogin")
@@ -75,6 +81,7 @@ def _login_to_portal(page: Any, login_url: str, username: str, password: str) ->
         err_el = page.locator("#lblMessage")
         err_text = err_el.inner_text().strip() if err_el.count() else ""
         raise RuntimeError(f"Portal login failed at {page.url}: {err_text or 'Invalid credentials'}")
+    _log("Portal login succeeded.")
 
 
 def _search_general_requests(
@@ -83,6 +90,7 @@ def _search_general_requests(
     request_type: str = "Creation",
 ) -> list[dict[str, Any]]:
     """Fetch rows from Approvals -> GeneralRequest (/GeneralRequest)."""
+    _log(f"Opening {base_url}/GeneralRequest (Request Type={request_type!r}) ...")
     page.goto(f"{base_url}/GeneralRequest", wait_until="domcontentloaded", timeout=30000)
     page.wait_for_selector("#ctl00_ContentPlaceHolder1_drpRequestType", timeout=15000)
 
@@ -234,14 +242,14 @@ def list_creation_requests(
     status_filter: str = "All",
     category_filter: str = "",
     pending_with_filter: str = "",
-    headless: bool = True,
+    headless: bool = False,
 ) -> list[dict[str, Any]]:
     """Log into eAIMS and list Creation requests from GeneralRequest (default) or MyRequest."""
     from playwright.sync_api import sync_playwright
 
     base_url = _portal_base_url(login_url)
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=headless)
+        browser = p.chromium.launch(headless=headless, slow_mo=0 if headless else 150)
         # Wide viewport ensures FooTable keeps all columns and Select/View links visible.
         context = browser.new_context(viewport={"width": 1600, "height": 900})
         page = context.new_page()
@@ -280,14 +288,14 @@ def fetch_creation_request_detail(
     request_index: int = 0,
     sr_no: str | None = None,
     peek_itadmin_email: bool = True,
-    headless: bool = True,
+    headless: bool = False,
 ) -> dict[str, Any]:
     """Log into eAIMS, pick one Creation request, and return its detail fields."""
     from playwright.sync_api import sync_playwright
 
     base_url = _portal_base_url(login_url)
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=headless)
+        browser = p.chromium.launch(headless=headless, slow_mo=0 if headless else 150)
         context = browser.new_context(viewport={"width": 1600, "height": 900})
         page = context.new_page()
         try:
@@ -327,6 +335,7 @@ def fetch_creation_request_detail(
             if not target.get("action_id"):
                 raise RuntimeError(f"Select/View link not found for Sr. No. {target['sr_no']}.")
 
+            _log(f"Selecting Creation request Sr. No. {target['sr_no']} ({target.get('name') or target.get('first_name', '')}) ...")
             with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
                 page.click(f"#{target['action_id']}")
             detail = _read_request_detail(page)
@@ -334,6 +343,7 @@ def fetch_creation_request_detail(
             detail["approval_status"] = target.get("approval_status") or target.get("pending_with", "")
 
             if peek_itadmin_email and detail.get("has_close_uam_button"):
+                _log("Checking /ITAdmin for requester email ...")
                 with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
                     page.click("#ctl00_ContentPlaceHolder1_btn_close")
                 page.wait_for_selector("#ctl00_ContentPlaceHolder1_bttn_frm_save", timeout=20000)
@@ -357,7 +367,7 @@ def close_uam_and_approve(
     action_date: str = "",
     remarks: str = "",
     submit_approve: bool = True,
-    headless: bool = True,
+    headless: bool = False,
 ) -> dict[str, Any]:
     """Open GeneralRequest -> Select -> Close UAM (/ITAdmin), fill UAM fields, and Approve."""
     from playwright.sync_api import sync_playwright
@@ -367,7 +377,7 @@ def close_uam_and_approve(
     alerts: list[str] = []
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=headless)
+        browser = p.chromium.launch(headless=headless, slow_mo=0 if headless else 150)
         context = browser.new_context(viewport={"width": 1600, "height": 900})
         page = context.new_page()
         page.on("dialog", lambda d: (alerts.append(d.message), d.accept()))
@@ -380,14 +390,17 @@ def close_uam_and_approve(
                     f"Creation request Sr. No. {sr_no!r} not found in GeneralRequest."
                 )
 
+            _log(f"Selecting Sr. No. {sr_no} for UAM closure ...")
             with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
                 page.click(f"#{target['action_id']}")
 
+            _log("Clicking Close UAM ...")
             close_btn = page.locator("#ctl00_ContentPlaceHolder1_btn_close")
             close_btn.wait_for(state="visible", timeout=15000)
             with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
                 close_btn.click()
 
+            _log("Filling /ITAdmin UAM closure fields ...")
             page.wait_for_selector("#ctl00_ContentPlaceHolder1_bttn_frm_save", timeout=20000)
             page.select_option("#ctl00_ContentPlaceHolder1_ddl_authorization", value=authorization_provided)
             page.select_option("#ctl00_ContentPlaceHolder1_ddl_requester", value=requester_notified)
@@ -408,17 +421,29 @@ def close_uam_and_approve(
             page.fill("#ctl00_ContentPlaceHolder1_txt_app_username", app_username)
             page.fill("#ctl00_ContentPlaceHolder1_txt_Pass", app_password)
             page.fill("#ctl00_ContentPlaceHolder1_txt_ad_remark", final_remarks)
+            _log(
+                f"Filled ITAdmin (Auth={authorization_provided}, Notified={requester_notified}, "
+                f"Date={date_used}, AppUser={app_username})."
+            )
 
             if submit_approve:
+                _log("Clicking Approve and signing e-Signature popup ...")
                 page.click("#ctl00_ContentPlaceHolder1_bttn_frm_save")
                 iframe_el = page.locator("iframe.fancybox-iframe")
                 iframe_el.wait_for(state="visible", timeout=15000)
                 frame = page.frame_locator("iframe.fancybox-iframe")
-                frame.locator("#txt_usrid").fill(username)
-                frame.locator("#txt_pwd").fill(password)
+                # txt_usrid is disabled and prefilled with the logged-in user; only fill txt_pwd.
+                pwd_input = frame.locator("#txt_pwd")
+                pwd_input.wait_for(state="visible", timeout=15000)
+                pwd_input.fill(password)
                 frame.locator("#btn_esign").click()
-                page.wait_for_load_state("networkidle", timeout=25000)
-                time.sleep(1.5)
+                try:
+                    iframe_el.wait_for(state="detached", timeout=15000)
+                except Exception:
+                    pass
+                page.wait_for_load_state("networkidle", timeout=20000)
+                time.sleep(1.0)
+                _log(f"Approve submitted. Current URL: {page.url}")
 
             return {
                 "status": "approved" if submit_approve else "filled_not_approved",
