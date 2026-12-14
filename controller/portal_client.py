@@ -69,19 +69,26 @@ def map_portal_request_to_agent_user(
 
 
 def _login_to_portal(page: Any, login_url: str, username: str, password: str) -> None:
-    _log(f"Navigating to {login_url} ...")
-    page.goto(login_url, wait_until="domcontentloaded", timeout=30000)
-    _log(f"Signing in as {username!r} ...")
-    page.fill("#txtlusrid", username)
-    page.fill("#txtlpwd", password)
-    page.click("#btn_llogin")
-    page.wait_for_load_state("networkidle", timeout=30000)
+    for attempt in range(2):
+        _log(f"Navigating to {login_url} ...")
+        page.goto(login_url, wait_until="domcontentloaded", timeout=30000)
+        _log(f"Signing in as {username!r} ...")
+        page.fill("#txtlusrid", username)
+        page.fill("#txtlpwd", password)
+        page.click("#btn_llogin")
+        page.wait_for_load_state("networkidle", timeout=30000)
 
-    if "/Login" in page.url and "/Dashboard" not in page.url:
+        if "/Login" not in page.url or "/Dashboard" in page.url:
+            _log("Portal login succeeded.")
+            return
+
         err_el = page.locator("#lblMessage")
         err_text = err_el.inner_text().strip() if err_el.count() else ""
+        if attempt == 0 and "wait for" in err_text.lower():
+            _log(f"Portal cooldown ({err_text}); waiting 11s before retry ...")
+            time.sleep(11)
+            continue
         raise RuntimeError(f"Portal login failed at {page.url}: {err_text or 'Invalid credentials'}")
-    _log("Portal login succeeded.")
 
 
 def _search_general_requests(
@@ -187,8 +194,23 @@ def _span_text(row: Any, suffix: str) -> str:
     return loc.first.inner_text().strip()
 
 
+def _fill_if_editable(page: Any, selector: str, value: str) -> None:
+    loc = page.locator(selector)
+    if loc.count() and loc.is_visible() and loc.is_editable():
+        loc.fill(value)
+def _first_val(page: Any, *selectors: str) -> str:
+    for sel in selectors:
+        val = _input_val(page, sel)
+        if val:
+            return val
+    return ""
+
+
 def _read_request_detail(page: Any) -> dict[str, Any]:
-    page.wait_for_selector("#ctl00_ContentPlaceHolder1_txt_app_empntid", timeout=20000)
+    page.wait_for_selector(
+        "#ctl00_ContentPlaceHolder1_txt_app_empntid, #ctl00_ContentPlaceHolder1_txt_ad_empntid",
+        timeout=20000,
+    )
 
     systems: list[dict[str, str]] = []
     sys_rows = page.locator("#ctl00_ContentPlaceHolder1_datagridview tbody tr")
@@ -217,15 +239,51 @@ def _read_request_detail(page: Any) -> dict[str, Any]:
     return {
         "detail_url": page.url,
         "request_type": _input_val(page, "#ctl00_ContentPlaceHolder1_txtRequestType"),
-        "department": _input_val(page, "#ctl00_ContentPlaceHolder1_txt_app_department"),
-        "request_category": _input_val(page, "#ctl00_ContentPlaceHolder1_txt_app_reqcat"),
-        "job_location": _input_val(page, "#ctl00_ContentPlaceHolder1_txt_app_jobloc"),
-        "first_name": _input_val(page, "#ctl00_ContentPlaceHolder1_txt_app_fn"),
-        "last_name": _input_val(page, "#ctl00_ContentPlaceHolder1_txt_app_ln"),
-        "user_hod_name": _input_val(page, "#ctl00_ContentPlaceHolder1_txt_app_userhodname"),
-        "employee_code": _input_val(page, "#ctl00_ContentPlaceHolder1_txt_app_empcode"),
-        "employee_ad_id": _input_val(page, "#ctl00_ContentPlaceHolder1_txt_app_empntid"),
-        "designation": _input_val(page, "#ctl00_ContentPlaceHolder1_txt_app_designation"),
+        "department": _first_val(
+            page,
+            "#ctl00_ContentPlaceHolder1_txt_app_department",
+            "#ctl00_ContentPlaceHolder1_txt_ad_depart",
+        ),
+        "request_category": _first_val(
+            page,
+            "#ctl00_ContentPlaceHolder1_txt_app_reqcat",
+            "#ctl00_ContentPlaceHolder1_txt_ad_reqcat",
+        ),
+        "job_location": _first_val(
+            page,
+            "#ctl00_ContentPlaceHolder1_txt_app_jobloc",
+            "#ctl00_ContentPlaceHolder1_txt_ad_jobloc",
+        ),
+        "first_name": _first_val(
+            page,
+            "#ctl00_ContentPlaceHolder1_txt_app_fn",
+            "#ctl00_ContentPlaceHolder1_txt_ad_fn",
+        ),
+        "last_name": _first_val(
+            page,
+            "#ctl00_ContentPlaceHolder1_txt_app_ln",
+            "#ctl00_ContentPlaceHolder1_txt_ad_ln",
+        ),
+        "user_hod_name": _first_val(
+            page,
+            "#ctl00_ContentPlaceHolder1_txt_app_userhodname",
+            "#ctl00_ContentPlaceHolder1_txt_ad_userhodname",
+        ),
+        "employee_code": _first_val(
+            page,
+            "#ctl00_ContentPlaceHolder1_txt_app_empcode",
+            "#ctl00_ContentPlaceHolder1_txt_ad_empcode",
+        ),
+        "employee_ad_id": _first_val(
+            page,
+            "#ctl00_ContentPlaceHolder1_txt_app_empntid",
+            "#ctl00_ContentPlaceHolder1_txt_ad_empntid",
+        ),
+        "designation": _first_val(
+            page,
+            "#ctl00_ContentPlaceHolder1_txt_app_designation",
+            "#ctl00_ContentPlaceHolder1_txt_ad_designation",
+        ),
         "requester_remark": remark,
         "systems": systems,
         "has_close_uam_button": page.locator("#ctl00_ContentPlaceHolder1_btn_close").count() > 0,
@@ -418,9 +476,10 @@ def close_uam_and_approve(
                 today_link.click()
 
             date_used = _input_val(page, "#ctl00_ContentPlaceHolder1_txt_date")
-            page.fill("#ctl00_ContentPlaceHolder1_txt_app_username", app_username)
-            page.fill("#ctl00_ContentPlaceHolder1_txt_Pass", app_password)
-            page.fill("#ctl00_ContentPlaceHolder1_txt_ad_remark", final_remarks)
+            _fill_if_editable(page, "#ctl00_ContentPlaceHolder1_txt_AD_username", app_username)
+            _fill_if_editable(page, "#ctl00_ContentPlaceHolder1_txt_app_username", app_username)
+            _fill_if_editable(page, "#ctl00_ContentPlaceHolder1_txt_Pass", app_password)
+            _fill_if_editable(page, "#ctl00_ContentPlaceHolder1_txt_ad_remark", final_remarks)
             _log(
                 f"Filled ITAdmin (Auth={authorization_provided}, Notified={requester_notified}, "
                 f"Date={date_used}, AppUser={app_username})."
