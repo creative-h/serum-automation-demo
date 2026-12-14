@@ -11,7 +11,7 @@ Remote desktop automation demo for **Serum** (`serum-automation-demo`). Connects
   - `GET /users/dropdowns` — Reads valid `cmb_Enabled` and `cmb_Role` options
   - `POST /users` — Creates a new user in `User Master` (`frm_user`), dismisses popups, and verifies the record in `User List`
 - **`controller/`** (runs on your local controller machine):
-  - `portal_client.py` — Uses Playwright to log into eAIMS, open **My Request**, pick a **Creation** request, and map its fields (`Employee AD Id`, `First Name`, `Last Name`, `Department`, `Job Location`, `System Role`) to the desktop agent payload
+  - `portal_client.py` — Uses Playwright to log into eAIMS, open **Approvals -> General Request** (`/GeneralRequest`, or `/MyRequest` with `--source myrequest`), pick a **Creation** request, map its fields to the desktop agent, and after successful creation click **Close UAM** (`/ITAdmin`) -> fill `Authorization Provided`, `Requester Notified`, `Action Perform date`, `Application Username`, `Password`, `Remarks` -> click **Approve** + e-Signature (`ElectronicSignwithoutRemarks`)
   - `client.py` — Orchestrates portal extraction + remote desktop agent calls via `X-API-Key` auth
 
 ---
@@ -57,16 +57,23 @@ Remote desktop automation demo for **Serum** (`serum-automation-demo`). Connects
    python controller/client.py health
    python controller/client.py fetch-all
    ```
-4. Preview **Creation** requests from eAIMS **My Request**:
+4. Preview **Creation** requests from eAIMS **Approvals -> General Request** (default) or **My Request**:
    ```powershell
    python controller/client.py portal-requests
+   python controller/client.py portal-requests --source myrequest
    ```
-5. Fetch one Creation request from eAIMS and create that user on the remote desktop agent:
+5. Fetch one Creation request from eAIMS, create that user on the remote desktop agent, and automatically close UAM + approve on `/ITAdmin`:
    ```powershell
    python controller/client.py create-user
    ```
    Useful optional flags:
-   - `--dry-run` — Fetch and map the portal request without calling the agent
+   - `--dry-run` — Fetch and map the portal request without calling the agent or closing UAM
+   - `--no-approve` — Fill the `/ITAdmin` UAM closure fields without clicking `Approve`
+   - `--skip-close-uam` — Create the user on the desktop app without closing UAM
    - `--request-index 1` or `--sr-no 2` — Pick a specific Creation request row
-   - `--show-browser` — Watch Chromium perform the login and request extraction
+   - `--show-browser` — Watch Chromium perform the login, request extraction, and UAM closure
    - `--user-id ... --user-name ... --password ...` — Manual override (skips portal)
+6. Or run only the UAM closure step on `/ITAdmin`:
+   ```powershell
+   python controller/client.py close-uam --sr-no 2 --app-username aakash.k
+   ```

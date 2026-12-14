@@ -18,6 +18,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from controller.portal_client import (
+    close_uam_and_approve,
     fetch_creation_request_detail,
     list_creation_requests,
     map_portal_request_to_agent_user,
@@ -146,12 +147,15 @@ def main() -> None:
 
     p_portal = sub.add_parser(
         "portal-requests",
-        help="List Creation requests from eAIMS MyRequest page",
+        help="List Creation requests from eAIMS Approvals -> GeneralRequest (default) or MyRequest",
     )
     p_portal.add_argument("--portal-url", default="")
     p_portal.add_argument("--portal-user", default="")
     p_portal.add_argument("--portal-password", default="")
+    p_portal.add_argument("--source", default="general", choices=["general", "myrequest"])
     p_portal.add_argument("--status-filter", default="All")
+    p_portal.add_argument("--category", default="ALL")
+    p_portal.add_argument("--pending-with", default="")
     p_portal.add_argument("--show-browser", action="store_true")
 
     p_create = sub.add_parser(
@@ -161,7 +165,10 @@ def main() -> None:
     p_create.add_argument("--portal-url", default="")
     p_create.add_argument("--portal-user", default="")
     p_create.add_argument("--portal-password", default="")
+    p_create.add_argument("--source", default="general", choices=["general", "myrequest"])
     p_create.add_argument("--status-filter", default="All")
+    p_create.add_argument("--category", default="APPLICATIONS")
+    p_create.add_argument("--pending-with", default="")
     p_create.add_argument("--request-index", type=int, default=0)
     p_create.add_argument("--sr-no", default=None)
     p_create.add_argument(
@@ -178,6 +185,25 @@ def main() -> None:
         action="store_true",
         help="Fetch and map the portal request without calling the desktop agent",
     )
+    p_create.add_argument(
+        "--skip-close-uam",
+        action="store_true",
+        help="Create the desktop user without closing/approving the UAM on the portal",
+    )
+    p_create.add_argument(
+        "--close-if-exists",
+        action="store_true",
+        help="Close UAM even if the user already existed on the desktop app",
+    )
+    p_create.add_argument("--auth-provided", default="Yes", choices=["Yes", "No"])
+    p_create.add_argument("--requester-notified", default="Yes", choices=["Yes", "No"])
+    p_create.add_argument("--action-date", default="")
+    p_create.add_argument("--remarks", default="")
+    p_create.add_argument(
+        "--no-approve",
+        action="store_true",
+        help="Fill the ITAdmin UAM fields without clicking Approve",
+    )
     # Optional manual overrides (if provided, skips portal fetch unless --sr-no/--request-index)
     p_create.add_argument("--user-id", default="")
     p_create.add_argument("--user-name", default="")
@@ -187,6 +213,26 @@ def main() -> None:
     p_create.add_argument("--enabled", default="", choices=["", "Y", "N"])
     p_create.add_argument("--role", default="")
 
+    p_close = sub.add_parser(
+        "close-uam",
+        help="Close UAM and approve a GeneralRequest Creation row on /ITAdmin",
+    )
+    p_close.add_argument("--portal-url", default="")
+    p_close.add_argument("--portal-user", default="")
+    p_close.add_argument("--portal-password", default="")
+    p_close.add_argument("--sr-no", required=True)
+    p_close.add_argument("--app-username", required=True)
+    p_close.add_argument(
+        "--app-password",
+        default=os.getenv("PORTAL_DEFAULT_USER_PASSWORD", "Test@123"),
+    )
+    p_close.add_argument("--auth-provided", default="Yes", choices=["Yes", "No"])
+    p_close.add_argument("--requester-notified", default="Yes", choices=["Yes", "No"])
+    p_close.add_argument("--action-date", default="")
+    p_close.add_argument("--remarks", default="")
+    p_close.add_argument("--no-approve", action="store_true")
+    p_close.add_argument("--show-browser", action="store_true")
+
     args = parser.parse_args()
 
     if args.cmd == "portal-requests":
@@ -195,11 +241,14 @@ def main() -> None:
             login_url=login_url,
             username=p_user,
             password=p_pass,
+            source=args.source,
             status_filter=args.status_filter,
+            category_filter=args.category,
+            pending_with_filter=args.pending_with,
             headless=not args.show_browser,
         )
         _save_json(OUTPUT_DIR / "portal_requests.json", rows)
-        print(json.dumps({"count": len(rows), "creation_requests": rows}, indent=2, ensure_ascii=False))
+        print(json.dumps({"source": args.source, "count": len(rows), "creation_requests": rows}, indent=2, ensure_ascii=False))
         return
 
     if args.cmd == "create-user" and not args.user_id:
@@ -208,7 +257,10 @@ def main() -> None:
             login_url=login_url,
             username=p_user,
             password=p_pass,
+            source=args.source,
             status_filter=args.status_filter,
+            category_filter=args.category,
+            pending_with_filter=args.pending_with,
             request_index=args.request_index,
             sr_no=args.sr_no,
             headless=not args.show_browser,
@@ -248,18 +300,77 @@ def main() -> None:
         client = RemoteDesktopClient(base_url=args.url, api_key=args.api_key)
         agent_res = client.create_user(**mapped)
         safe_mapped = {**mapped, "password": "***"}
+
+        uam_result: dict[str, Any]
+        sr_no = portal_req.get("summary_row", {}).get("sr_no")
+        can_close = (
+            not args.skip_close_uam
+            and portal_req.get("has_close_uam_button")
+            and sr_no
+            and (
+                (agent_res.get("status") == "created" and agent_res.get("verified"))
+                or (args.close_if_exists and agent_res.get("status") == "already_exists")
+            )
+        )
+        if can_close:
+            uam_result = close_uam_and_approve(
+                login_url=login_url,
+                username=p_user,
+                password=p_pass,
+                sr_no=str(sr_no),
+                app_username=mapped["user_id"],
+                app_password=mapped["password"],
+                authorization_provided=args.auth_provided,
+                requester_notified=args.requester_notified,
+                action_date=args.action_date,
+                remarks=args.remarks,
+                submit_approve=not args.no_approve,
+                headless=not args.show_browser,
+            )
+        else:
+            uam_result = {
+                "status": "skipped",
+                "reason": (
+                    "skip_close_uam flag set"
+                    if args.skip_close_uam
+                    else "Close UAM button not present on this request stage"
+                    if not portal_req.get("has_close_uam_button")
+                    else f"Desktop agent status was {agent_res.get('status')!r} (verified={agent_res.get('verified')})"
+                ),
+            }
+
         print(
             json.dumps(
                 {
-                    "source": "eAIMS_portal",
-                    "sr_no": portal_req.get("summary_row", {}).get("sr_no"),
+                    "source": args.source,
+                    "sr_no": sr_no,
                     "mapped_user": safe_mapped,
                     "agent_response": agent_res,
+                    "uam_closure": uam_result,
                 },
                 indent=2,
                 ensure_ascii=False,
             )
         )
+        return
+
+    if args.cmd == "close-uam":
+        login_url, p_user, p_pass = _resolve_portal_creds(args)
+        uam_res = close_uam_and_approve(
+            login_url=login_url,
+            username=p_user,
+            password=p_pass,
+            sr_no=args.sr_no,
+            app_username=args.app_username,
+            app_password=args.app_password,
+            authorization_provided=args.auth_provided,
+            requester_notified=args.requester_notified,
+            action_date=args.action_date,
+            remarks=args.remarks,
+            submit_approve=not args.no_approve,
+            headless=not args.show_browser,
+        )
+        print(json.dumps(uam_res, indent=2, ensure_ascii=False))
         return
 
     if not args.url:

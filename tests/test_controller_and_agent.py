@@ -226,6 +226,7 @@ class TestAutomationHelpers(unittest.TestCase):
             "employee_ad_id": "SuperAdmin   ",
             "department": "Quality Control",
             "job_location": "INDORE",
+            "email": "super.real@swastisolutions.com",
             "approval_status": "Pending",
             "systems": [{"system_role": "Admin"}],
         }
@@ -237,7 +238,7 @@ class TestAutomationHelpers(unittest.TestCase):
         self.assertEqual(mapped["address"], "Quality Control, INDORE")
         self.assertEqual(mapped["role"], "Administrator")
         self.assertEqual(mapped["enabled"], "Y")
-        self.assertEqual(mapped["email"], "superadmin@serum.local")
+        self.assertEqual(mapped["email"], "super.real@swastisolutions.com")
         self.assertEqual(mapped["password"], "pw1")
 
         normal_sample = {
