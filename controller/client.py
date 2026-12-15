@@ -20,8 +20,10 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from controller.db_client import (
+    close_uam_via_sp,
     fetch_stage3_pending_requests,
     map_sql_request_to_agent_user,
+    resolve_stage3_approver,
 )
 from controller.portal_client import (
     close_uam_and_approve,
@@ -140,10 +142,13 @@ def _process_sql_request(
     selected_row: dict[str, str],
     client: RemoteDesktopClient,
     agent_url: str,
+    conn_str: str,
     default_password: str,
     email_domain: str,
     skip_close_uam: bool,
     close_if_exists: bool,
+    close_method: str,
+    created_by: str,
     auth_provided: str,
     requester_notified: str,
     action_date: str,
@@ -152,7 +157,7 @@ def _process_sql_request(
     headless: bool,
     portal_creds: tuple[str, str, str] | None,
 ) -> dict[str, Any]:
-    """Create a desktop user from one SQL Stage 3 row and close UAM on the portal."""
+    """Create a desktop user from one SQL Stage 3 row and close UAM via SP or portal."""
     _save_json(OUTPUT_DIR / "last_sql_request.json", selected_row)
     mapped = map_sql_request_to_agent_user(
         selected_row,
@@ -164,20 +169,67 @@ def _process_sql_request(
     _log(f"Desktop agent response: status={agent_res.get('status')!r}, verified={agent_res.get('verified')}")
     safe_mapped = {**mapped, "password": "***"}
 
+    final_remark = (remarks or os.getenv("UAM_CLOSURE_REMARK", "") or "Serum Automation Agent").strip()
     match_name = f"{selected_row.get('FirstName', '')} {selected_row.get('LastName', '')}".strip()
     match_system = selected_row.get("systemid") or selected_row.get("systemname") or ""
 
     can_close = (
         not skip_close_uam
-        and bool(match_name)
+        and submit_approve
         and (
             (agent_res.get("status") == "created" and agent_res.get("verified"))
             or (close_if_exists and agent_res.get("status") == "already_exists")
         )
     )
     if can_close:
+        if close_method == "sp":
+            pref_user = portal_creds[1] if portal_creds else os.getenv("PORTAL_USERNAME", "")
+            is_auto = not created_by or created_by.lower() == "auto"
+            approver = resolve_stage3_approver(
+                conn_str,
+                parent_id=selected_row.get("Parentid", ""),
+                child_id=selected_row.get("Childid", ""),
+                preferred_user=pref_user if is_auto else created_by,
+                allow_assigned_fallback=is_auto,
+            )
+            _log(
+                f"Closing UAM via dbo.USP_uamclosure (Parentid={selected_row.get('Parentid')}, "
+                f"Childid={selected_row.get('Childid')}, CreatedBy={approver!r}, Remark={final_remark!r}) ..."
+            )
+            uam_result = close_uam_via_sp(
+                conn_str,
+                sql_row=selected_row,
+                app_username=mapped["user_id"],
+                app_password=mapped["password"],
+                created_by=approver,
+                email=mapped["email"],
+                authorization_provided=auth_provided,
+                requester_notified=requester_notified,
+                remark=final_remark,
+            )
+        else:
+            if portal_creds is None:
+                raise SystemExit("PORTAL_LOGIN_URL, PORTAL_USERNAME, and PORTAL_PASSWORD are required to close UAM.")
+            login_url, p_user, p_pass = portal_creds
+            uam_result = close_uam_and_approve(
+                login_url=login_url,
+                username=p_user,
+                password=p_pass,
+                sr_no=None,
+                match_name=match_name,
+                match_system=match_system,
+                app_username=mapped["user_id"],
+                app_password=mapped["password"],
+                authorization_provided=auth_provided,
+                requester_notified=requester_notified,
+                action_date=action_date,
+                remarks=final_remark,
+                submit_approve=submit_approve,
+                headless=headless,
+            )
+    elif not skip_close_uam and not submit_approve and close_method == "portal":
         if portal_creds is None:
-            raise SystemExit("PORTAL_LOGIN_URL, PORTAL_USERNAME, and PORTAL_PASSWORD are required to close UAM.")
+            raise SystemExit("PORTAL_LOGIN_URL, PORTAL_USERNAME, and PORTAL_PASSWORD are required for --no-approve.")
         login_url, p_user, p_pass = portal_creds
         uam_result = close_uam_and_approve(
             login_url=login_url,
@@ -191,8 +243,8 @@ def _process_sql_request(
             authorization_provided=auth_provided,
             requester_notified=requester_notified,
             action_date=action_date,
-            remarks=remarks,
-            submit_approve=submit_approve,
+            remarks=final_remark,
+            submit_approve=False,
             headless=headless,
         )
     else:
@@ -201,6 +253,8 @@ def _process_sql_request(
             "reason": (
                 "skip_close_uam flag set"
                 if skip_close_uam
+                else "--no-approve set with close-method=sp"
+                if not submit_approve
                 else f"Desktop agent status was {agent_res.get('status')!r} (verified={agent_res.get('verified')})"
             ),
         }
@@ -232,10 +286,12 @@ def run_stage3_watch(
     email_domain: str = "serum.local",
     skip_close_uam: bool = False,
     close_if_exists: bool = False,
+    close_method: str = "sp",
+    created_by: str = "auto",
     auth_provided: str = "Yes",
     requester_notified: str = "Yes",
     action_date: str = "",
-    remarks: str = "",
+    remarks: str = "Serum Automation Agent",
     submit_approve: bool = True,
     headless: bool = False,
     portal_creds: tuple[str, str, str] | None = None,
@@ -248,7 +304,7 @@ def run_stage3_watch(
 
     _log(
         f"Starting Stage 3 watcher (category={category!r}, interval={interval_seconds}s, "
-        f"approve={submit_approve}) ..."
+        f"close_method={close_method!r}, approve={submit_approve}) ..."
     )
     while True:
         cycle += 1
@@ -260,7 +316,6 @@ def run_stage3_watch(
                 category=category,
             )
             active_keys = {(r.get("Parentid", ""), r.get("Childid", "")) for r in rows}
-            # Drop keys that are no longer pending at Stage 3 in SQL.
             for k in list(cooldown_until):
                 if k not in active_keys:
                     del cooldown_until[k]
@@ -281,10 +336,13 @@ def run_stage3_watch(
                         selected_row=row,
                         client=client,
                         agent_url=agent_url,
+                        conn_str=conn_str,
                         default_password=default_password,
                         email_domain=email_domain,
                         skip_close_uam=skip_close_uam,
                         close_if_exists=close_if_exists,
+                        close_method=close_method,
+                        created_by=created_by,
                         auth_provided=auth_provided,
                         requester_notified=requester_notified,
                         action_date=action_date,
@@ -406,7 +464,15 @@ def main() -> None:
     p_create.add_argument("--auth-provided", default="Yes", choices=["Yes", "No"])
     p_create.add_argument("--requester-notified", default="Yes", choices=["Yes", "No"])
     p_create.add_argument("--action-date", default="")
-    p_create.add_argument("--remarks", default="")
+    p_create.add_argument(
+        "--remarks",
+        default=os.getenv("UAM_CLOSURE_REMARK", "Serum Automation Agent"),
+    )
+    p_create.add_argument("--close-method", default="sp", choices=["sp", "portal"])
+    p_create.add_argument(
+        "--created-by",
+        default=os.getenv("UAM_CLOSURE_CREATED_BY", "auto"),
+    )
     p_create.add_argument(
         "--no-approve",
         action="store_true",
@@ -423,12 +489,14 @@ def main() -> None:
 
     p_close = sub.add_parser(
         "close-uam",
-        help="Close UAM and approve a GeneralRequest Creation row on /ITAdmin",
+        help="Close UAM via dbo.USP_uamclosure (--parent-id) or portal UI (--sr-no)",
     )
+    p_close.add_argument("--db-conn", default="")
+    p_close.add_argument("--parent-id", default=None)
     p_close.add_argument("--portal-url", default="")
     p_close.add_argument("--portal-user", default="")
     p_close.add_argument("--portal-password", default="")
-    p_close.add_argument("--sr-no", required=True)
+    p_close.add_argument("--sr-no", default=None)
     p_close.add_argument("--app-username", required=True)
     p_close.add_argument(
         "--app-password",
@@ -437,7 +505,14 @@ def main() -> None:
     p_close.add_argument("--auth-provided", default="Yes", choices=["Yes", "No"])
     p_close.add_argument("--requester-notified", default="Yes", choices=["Yes", "No"])
     p_close.add_argument("--action-date", default="")
-    p_close.add_argument("--remarks", default="")
+    p_close.add_argument(
+        "--remarks",
+        default=os.getenv("UAM_CLOSURE_REMARK", "Serum Automation Agent"),
+    )
+    p_close.add_argument(
+        "--created-by",
+        default=os.getenv("UAM_CLOSURE_CREATED_BY", "auto"),
+    )
     p_close.add_argument("--no-approve", action="store_true")
     p_close.add_argument("--show-browser", action="store_true", help=argparse.SUPPRESS)
     p_close.add_argument("--headless", action="store_true", help="Run browser in background without showing window")
@@ -470,10 +545,18 @@ def main() -> None:
     )
     p_watch.add_argument("--skip-close-uam", action="store_true")
     p_watch.add_argument("--close-if-exists", action="store_true")
+    p_watch.add_argument("--close-method", default="sp", choices=["sp", "portal"])
+    p_watch.add_argument(
+        "--created-by",
+        default=os.getenv("UAM_CLOSURE_CREATED_BY", "auto"),
+    )
     p_watch.add_argument("--auth-provided", default="Yes", choices=["Yes", "No"])
     p_watch.add_argument("--requester-notified", default="Yes", choices=["Yes", "No"])
     p_watch.add_argument("--action-date", default="")
-    p_watch.add_argument("--remarks", default="")
+    p_watch.add_argument(
+        "--remarks",
+        default=os.getenv("UAM_CLOSURE_REMARK", "Serum Automation Agent"),
+    )
     p_watch.add_argument("--no-approve", action="store_true")
     p_watch.add_argument("--headless", action="store_true")
 
@@ -501,7 +584,11 @@ def main() -> None:
             raise SystemExit("UAM_DB_CONN_STR is required (pass --db-conn or set it in controller/.env).")
         if not args.url or not args.api_key:
             raise SystemExit("AGENT_URL and AGENT_API_KEY are required in controller/.env.")
-        portal_creds = None if args.skip_close_uam else _resolve_portal_creds(args)
+        portal_creds = (
+            None
+            if (args.skip_close_uam or args.close_method == "sp")
+            else _resolve_portal_creds(args)
+        )
         client = RemoteDesktopClient(base_url=args.url, api_key=args.api_key)
         try:
             run_stage3_watch(
@@ -517,6 +604,8 @@ def main() -> None:
                 email_domain=args.email_domain,
                 skip_close_uam=args.skip_close_uam,
                 close_if_exists=args.close_if_exists,
+                close_method=args.close_method,
+                created_by=args.created_by,
                 auth_provided=args.auth_provided,
                 requester_notified=args.requester_notified,
                 action_date=args.action_date,
@@ -571,16 +660,23 @@ def main() -> None:
                     f"request_index={args.request_index} out of range (found {len(sql_rows)} SQL requests)."
                 )
             selected_row = sql_rows[args.request_index]
-            portal_creds = None if args.skip_close_uam else _resolve_portal_creds(args)
+            portal_creds = (
+                None
+                if (args.skip_close_uam or args.close_method == "sp")
+                else _resolve_portal_creds(args)
+            )
             client = RemoteDesktopClient(base_url=args.url, api_key=args.api_key)
             output_payload = _process_sql_request(
                 selected_row=selected_row,
                 client=client,
                 agent_url=args.url,
+                conn_str=conn_str,
                 default_password=args.default_password,
                 email_domain=args.email_domain,
                 skip_close_uam=args.skip_close_uam,
                 close_if_exists=args.close_if_exists,
+                close_method=args.close_method,
+                created_by=args.created_by,
                 auth_provided=args.auth_provided,
                 requester_notified=args.requester_notified,
                 action_date=args.action_date,
@@ -746,6 +842,38 @@ def main() -> None:
         return
 
     if args.cmd == "close-uam":
+        if args.parent_id:
+            conn_str = (args.db_conn or os.getenv("UAM_DB_CONN_STR", "")).strip()
+            if not conn_str:
+                raise SystemExit("UAM_DB_CONN_STR is required when closing UAM with --parent-id.")
+            rows = fetch_stage3_pending_requests(conn_str, request_type="", parent_id=args.parent_id)
+            if not rows:
+                raise SystemExit(f"No Stage 3 pending row found in SQL Server for Parentid={args.parent_id!r}.")
+            row = rows[0]
+            pref_user = os.getenv("PORTAL_USERNAME", "")
+            is_auto = not args.created_by or args.created_by.lower() == "auto"
+            approver = resolve_stage3_approver(
+                conn_str,
+                parent_id=row["Parentid"],
+                child_id=row["Childid"],
+                preferred_user=pref_user if is_auto else args.created_by,
+                allow_assigned_fallback=is_auto,
+            )
+            uam_res = close_uam_via_sp(
+                conn_str,
+                sql_row=row,
+                app_username=args.app_username,
+                app_password=args.app_password,
+                created_by=approver,
+                authorization_provided=args.auth_provided,
+                requester_notified=args.requester_notified,
+                remark=args.remarks,
+            )
+            print(json.dumps(uam_res, indent=2, ensure_ascii=False))
+            return
+
+        if not args.sr_no:
+            raise SystemExit("Pass either --parent-id (for SP closure) or --sr-no (for portal UI closure).")
         login_url, p_user, p_pass = _resolve_portal_creds(args)
         uam_res = close_uam_and_approve(
             login_url=login_url,

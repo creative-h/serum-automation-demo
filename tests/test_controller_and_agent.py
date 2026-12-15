@@ -6,6 +6,7 @@ import json
 import tempfile
 import threading
 import unittest
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -31,7 +32,11 @@ from controller.client import (
     _save_users_outputs,
     run_stage3_watch,
 )
-from controller.db_client import map_sql_request_to_agent_user, normalize_odbc_conn_str
+from controller.db_client import (
+    close_uam_via_sp,
+    map_sql_request_to_agent_user,
+    normalize_odbc_conn_str,
+)
 from controller.portal_client import map_portal_request_to_agent_user
 
 
@@ -318,9 +323,10 @@ class TestAutomationHelpers(unittest.TestCase):
             with (
                 patch("controller.client.OUTPUT_DIR", Path(tmp)),
                 patch("controller.client.fetch_stage3_pending_requests", return_value=[sample_row]),
+                patch("controller.client.resolve_stage3_approver", return_value="ApplicationAdmin1"),
                 patch(
-                    "controller.client.close_uam_and_approve",
-                    return_value={"status": "approved", "sr_no": "1"},
+                    "controller.client.close_uam_via_sp",
+                    return_value={"status": "closed_via_sp", "remark": "Serum Automation Agent"},
                 ) as mock_close,
                 patch("controller.client.time.sleep"),
             ):
@@ -331,13 +337,48 @@ class TestAutomationHelpers(unittest.TestCase):
                     max_cycles=2,
                     interval_seconds=1,
                     retry_cooldown_seconds=300,
-                    portal_creds=("http://portal/Login", "u", "p"),
+                    close_method="sp",
                 )
 
         self.assertEqual(len(outcomes), 1)
         mock_client.create_user.assert_called_once()
         mock_close.assert_called_once()
-        self.assertEqual(outcomes[0]["uam_closure"]["status"], "approved")
+        self.assertEqual(outcomes[0]["uam_closure"]["status"], "closed_via_sp")
+        self.assertEqual(outcomes[0]["uam_closure"]["remark"], "Serum Automation Agent")
+
+    def test_close_uam_via_sp_executes_proc_with_style_106_date(self) -> None:
+        mock_conn = unittest.mock.MagicMock()
+        mock_cursor = mock_conn.__enter__.return_value.cursor.return_value
+        sample_row = {
+            "Parentid": "UP000005338",
+            "Childid": "UC000005485",
+            "RequestCategory": "APPLICATIONS",
+            "location": "MUMBAI",
+            "ADdocid": "Nitin.s",
+            "UserHODemailid": "hod@example.com",
+        }
+        dt = datetime(2026, 12, 15, 15, 45, 0)
+        with patch("pyodbc.connect", return_value=mock_conn):
+            res = close_uam_via_sp(
+                "SERVER=185.131.55.105,1433;Initial Catalog=Encube_PRD_Server;uid=u;pwd=p;",
+                sql_row=sample_row,
+                app_username="Nitin.s",
+                app_password="pw1",
+                created_by="ApplicationAdmin1",
+                remark="Serum Automation Agent",
+                action_dt=dt,
+            )
+
+        self.assertEqual(res["status"], "closed_via_sp")
+        self.assertEqual(res["created_on"], "15 Dec 2026")
+        self.assertEqual(res["remark"], "Serum Automation Agent")
+        mock_cursor.execute.assert_called_once()
+        exec_sql, params = mock_cursor.execute.call_args[0]
+        self.assertIn("EXEC [dbo].[USP_uamclosure]", exec_sql)
+        self.assertEqual(params[11], "Serum Automation Agent")
+        self.assertEqual(params[12], "ApplicationAdmin1")
+        self.assertEqual(params[13], "15 Dec 2026")
+        mock_conn.__enter__.return_value.commit.assert_called_once()
 
 
 if __name__ == "__main__":

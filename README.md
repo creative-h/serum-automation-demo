@@ -11,9 +11,9 @@ Remote desktop automation demo for **Serum** (`serum-automation-demo`). Connects
   - `GET /users/dropdowns` — Reads valid `cmb_Enabled` and `cmb_Role` options
   - `POST /users` — Creates a new user in `User Master` (`frm_user`), dismisses popups, and verifies the record in `User List`
 - **`controller/`** (runs on your local controller machine):
-  - `db_client.py` — Queries `Encube_PRD_Server` SQL Server for Stage 3 pending (`approvar_stage = 3 AND approvar_status = 'P'`) Creation rows after Stage 2 approval
-  - `portal_client.py` — Uses Playwright to log into eAIMS, open **Approvals -> General Request** (`/GeneralRequest`, or `/MyRequest` with `--source myrequest`), pick a **Creation** request, and after successful desktop creation click **Close UAM** (`/ITAdmin`) -> fill `Authorization Provided`, `Requester Notified`, `Action Perform date`, `Application Username`, `Password`, `Remarks` -> click **Approve** + e-Signature (`ElectronicSignwithoutRemarks`)
-  - `client.py` — Orchestrates SQL Stage 3 / portal extraction + remote desktop agent calls via `X-API-Key` auth
+  - `db_client.py` — Queries `Encube_PRD_Server` SQL Server for Stage 3 pending (`approvar_stage = 3 AND approvar_status = 'P'`) Creation rows and closes completed requests via stored procedure `dbo.USP_uamclosure` (remark: `Serum Automation Agent`)
+  - `portal_client.py` — Uses Playwright for web portal inspection/approval when `--close-method portal` or `--source general|myrequest` is used
+  - `client.py` — Orchestrates SQL Stage 3 / portal extraction + remote desktop agent calls + UAM closure via `X-API-Key` auth
 
 ---
 
@@ -53,6 +53,8 @@ Remote desktop automation demo for **Serum** (`serum-automation-demo`). Connects
    PORTAL_DEFAULT_USER_PASSWORD=<default-password-for-created-users>
    PORTAL_EMAIL_DOMAIN=serum.local
    UAM_DB_CONN_STR=SERVER=<SQL_HOST>,1433;Initial Catalog=Encube_PRD_Server;uid=<DB_USER>;pwd=<DB_PASSWORD>;
+   UAM_CLOSURE_REMARK=Serum Automation Agent
+   UAM_CLOSURE_CREATED_BY=auto
    ```
 3. Check agent connectivity and fetch desktop/app details + existing users:
    ```powershell
