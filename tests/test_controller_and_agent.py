@@ -25,7 +25,12 @@ except Exception as _exc:
 from agent.config import AgentSettings
 from agent.desktop_info import collect_desktop_info
 from agent.stock_automation import read_cell_value
-from controller.client import RemoteDesktopClient, _load_dotenv_file, _save_users_outputs
+from controller.client import (
+    RemoteDesktopClient,
+    _load_dotenv_file,
+    _save_users_outputs,
+    run_stage3_watch,
+)
 from controller.db_client import map_sql_request_to_agent_user, normalize_odbc_conn_str
 from controller.portal_client import map_portal_request_to_agent_user
 
@@ -288,6 +293,51 @@ class TestAutomationHelpers(unittest.TestCase):
         self.assertEqual(mapped["role"], "Normal")
         self.assertEqual(mapped["enabled"], "Y")
         self.assertEqual(mapped["password"], "pw1")
+
+    def test_run_stage3_watch_processes_once_and_cools_down(self) -> None:
+        sample_row = {
+            "Parentid": "UP000005338",
+            "Childid": "UC000005485",
+            "RequestCategory": "APPLICATIONS",
+            "location": "MUMBAI",
+            "RequestType": "Creation",
+            "ADdocid": "Nitin.s",
+            "FirstName": "Nitin",
+            "LastName": "Shastri",
+            "Department": "IT",
+            "JobLocation": "MUMBAI",
+            "UserHODemailid": "hod@example.com",
+            "systemid": "EEI/QC/083",
+            "systemname": "DENSITY METER",
+            "systemRole": "Operator",
+        }
+        mock_client = unittest.mock.MagicMock()
+        mock_client.create_user.return_value = {"status": "created", "verified": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch("controller.client.OUTPUT_DIR", Path(tmp)),
+                patch("controller.client.fetch_stage3_pending_requests", return_value=[sample_row]),
+                patch(
+                    "controller.client.close_uam_and_approve",
+                    return_value={"status": "approved", "sr_no": "1"},
+                ) as mock_close,
+                patch("controller.client.time.sleep"),
+            ):
+                outcomes = run_stage3_watch(
+                    conn_str="SERVER=x;",
+                    client=mock_client,
+                    agent_url="http://127.0.0.1:8765",
+                    max_cycles=2,
+                    interval_seconds=1,
+                    retry_cooldown_seconds=300,
+                    portal_creds=("http://portal/Login", "u", "p"),
+                )
+
+        self.assertEqual(len(outcomes), 1)
+        mock_client.create_user.assert_called_once()
+        mock_close.assert_called_once()
+        self.assertEqual(outcomes[0]["uam_closure"]["status"], "approved")
 
 
 if __name__ == "__main__":

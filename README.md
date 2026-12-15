@@ -64,7 +64,18 @@ Remote desktop automation demo for **Serum** (`serum-automation-demo`). Connects
    python controller/client.py sql-requests
    python controller/client.py portal-requests
    ```
-5. Fetch a Stage 3 pending Creation request (from SQL Server when `UAM_DB_CONN_STR` is set, or pass `--source general`), create that user on the remote desktop agent, and automatically close UAM + approve on `/ITAdmin` if present in your portal queue:
+5. **Automatic continuous mode (`watch`)**: keep the controller running—every 15s it checks SQL Server for Stage 3 pending Creation requests (`approvar_stage = 3 AND approvar_status = 'P'`), creates each new user on `FOXIN-PC`, and closes/approves the request on the portal automatically:
+   ```powershell
+   python controller/client.py watch
+   ```
+   Useful optional flags:
+   - `--interval 10` — Poll interval in seconds (default: `15`)
+   - `--once` — Run one Stage 3 sweep and exit
+   - `--category ALL` — Watch all request categories (default: `APPLICATIONS`)
+   - `--headless` — Run Chromium in the background when closing UAM
+   - `--no-approve` — Fill `/ITAdmin` UAM fields without clicking `Approve`
+
+6. **Single-run mode (`create-user`)**: fetch one Creation request (`--source sql` by default when `UAM_DB_CONN_STR` is set, or `--source general`), create that user on the remote desktop agent, and automatically close UAM + approve on `/ITAdmin`:
    ```powershell
    python controller/client.py create-user
    ```
@@ -77,7 +88,7 @@ Remote desktop automation demo for **Serum** (`serum-automation-demo`). Connects
    - `--request-index 1` or `--sr-no 2` — Pick a specific Creation request row
    - `--headless` — Run Chromium in the background (by default the browser window opens visibly so you can watch every step)
    - `--user-id ... --user-name ... --password ...` — Manual override (skips portal)
-6. Or run only the UAM closure step on `/ITAdmin`:
+7. Or run only the UAM closure step on `/ITAdmin`:
    ```powershell
    python controller/client.py close-uam --sr-no 2 --app-username aakash.k
    ```

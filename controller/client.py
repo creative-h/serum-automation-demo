@@ -7,8 +7,10 @@ import csv
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -125,6 +127,186 @@ def _save_users_outputs(users: list[dict[str, Any]]) -> None:
         writer = csv.DictWriter(f, fieldnames=list(users[0].keys()))
         writer.writeheader()
         writer.writerows(users)
+
+
+def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def _process_sql_request(
+    *,
+    selected_row: dict[str, str],
+    client: RemoteDesktopClient,
+    agent_url: str,
+    default_password: str,
+    email_domain: str,
+    skip_close_uam: bool,
+    close_if_exists: bool,
+    auth_provided: str,
+    requester_notified: str,
+    action_date: str,
+    remarks: str,
+    submit_approve: bool,
+    headless: bool,
+    portal_creds: tuple[str, str, str] | None,
+) -> dict[str, Any]:
+    """Create a desktop user from one SQL Stage 3 row and close UAM on the portal."""
+    _save_json(OUTPUT_DIR / "last_sql_request.json", selected_row)
+    mapped = map_sql_request_to_agent_user(
+        selected_row,
+        default_password=default_password,
+        email_domain=email_domain,
+    )
+    _log(f"Creating user {mapped['user_id']!r} ({mapped['user_name']!r}) on desktop agent {agent_url} ...")
+    agent_res = client.create_user(**mapped)
+    _log(f"Desktop agent response: status={agent_res.get('status')!r}, verified={agent_res.get('verified')}")
+    safe_mapped = {**mapped, "password": "***"}
+
+    match_name = f"{selected_row.get('FirstName', '')} {selected_row.get('LastName', '')}".strip()
+    match_system = selected_row.get("systemid") or selected_row.get("systemname") or ""
+
+    can_close = (
+        not skip_close_uam
+        and bool(match_name)
+        and (
+            (agent_res.get("status") == "created" and agent_res.get("verified"))
+            or (close_if_exists and agent_res.get("status") == "already_exists")
+        )
+    )
+    if can_close:
+        if portal_creds is None:
+            raise SystemExit("PORTAL_LOGIN_URL, PORTAL_USERNAME, and PORTAL_PASSWORD are required to close UAM.")
+        login_url, p_user, p_pass = portal_creds
+        uam_result = close_uam_and_approve(
+            login_url=login_url,
+            username=p_user,
+            password=p_pass,
+            sr_no=None,
+            match_name=match_name,
+            match_system=match_system,
+            app_username=mapped["user_id"],
+            app_password=mapped["password"],
+            authorization_provided=auth_provided,
+            requester_notified=requester_notified,
+            action_date=action_date,
+            remarks=remarks,
+            submit_approve=submit_approve,
+            headless=headless,
+        )
+    else:
+        uam_result = {
+            "status": "skipped",
+            "reason": (
+                "skip_close_uam flag set"
+                if skip_close_uam
+                else f"Desktop agent status was {agent_res.get('status')!r} (verified={agent_res.get('verified')})"
+            ),
+        }
+
+    result = {
+        "processed_at": datetime.now(timezone.utc).isoformat(),
+        "source": "sql",
+        "parent_id": selected_row.get("Parentid"),
+        "child_id": selected_row.get("Childid"),
+        "mapped_user": safe_mapped,
+        "agent_response": agent_res,
+        "uam_closure": uam_result,
+    }
+    _append_jsonl(OUTPUT_DIR / "watch_history.jsonl", result)
+    return result
+
+
+def run_stage3_watch(
+    *,
+    conn_str: str,
+    client: RemoteDesktopClient,
+    agent_url: str,
+    category: str = "APPLICATIONS",
+    interval_seconds: int = 15,
+    once: bool = False,
+    max_cycles: int | None = None,
+    retry_cooldown_seconds: int = 300,
+    default_password: str = "Test@123",
+    email_domain: str = "serum.local",
+    skip_close_uam: bool = False,
+    close_if_exists: bool = False,
+    auth_provided: str = "Yes",
+    requester_notified: str = "Yes",
+    action_date: str = "",
+    remarks: str = "",
+    submit_approve: bool = True,
+    headless: bool = False,
+    portal_creds: tuple[str, str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Continuously poll SQL Server for Stage 3 pending Creation rows and automate them."""
+    processed_outcomes: list[dict[str, Any]] = []
+    # Maps (Parentid, Childid) -> monotonic timestamp until which we skip retrying.
+    cooldown_until: dict[tuple[str, str], float] = {}
+    cycle = 0
+
+    _log(
+        f"Starting Stage 3 watcher (category={category!r}, interval={interval_seconds}s, "
+        f"approve={submit_approve}) ..."
+    )
+    while True:
+        cycle += 1
+        now = time.monotonic()
+        try:
+            rows = fetch_stage3_pending_requests(
+                conn_str,
+                request_type="Creation",
+                category=category,
+            )
+            active_keys = {(r.get("Parentid", ""), r.get("Childid", "")) for r in rows}
+            # Drop keys that are no longer pending at Stage 3 in SQL.
+            for k in list(cooldown_until):
+                if k not in active_keys:
+                    del cooldown_until[k]
+
+            due_rows = [
+                r for r in rows
+                if cooldown_until.get((r.get("Parentid", ""), r.get("Childid", "")), 0.0) <= now
+            ]
+            if due_rows:
+                _log(f"[Cycle {cycle}] Found {len(due_rows)} Stage 3 pending Creation request(s).")
+            else:
+                _log(f"[Cycle {cycle}] No new Stage 3 pending Creation requests ({len(rows)} cooling down).")
+
+            for row in due_rows:
+                key = (row.get("Parentid", ""), row.get("Childid", ""))
+                try:
+                    res = _process_sql_request(
+                        selected_row=row,
+                        client=client,
+                        agent_url=agent_url,
+                        default_password=default_password,
+                        email_domain=email_domain,
+                        skip_close_uam=skip_close_uam,
+                        close_if_exists=close_if_exists,
+                        auth_provided=auth_provided,
+                        requester_notified=requester_notified,
+                        action_date=action_date,
+                        remarks=remarks,
+                        submit_approve=submit_approve,
+                        headless=headless,
+                        portal_creds=portal_creds,
+                    )
+                    processed_outcomes.append(res)
+                    print(json.dumps(res, indent=2, ensure_ascii=False), flush=True)
+                    cooldown_until[key] = time.monotonic() + retry_cooldown_seconds
+                except Exception as exc:
+                    _log(f"Error processing {key}: {exc}")
+                    cooldown_until[key] = time.monotonic() + min(retry_cooldown_seconds, 60)
+        except Exception as exc:
+            _log(f"[Cycle {cycle}] Poll error: {exc}")
+
+        if once or (max_cycles is not None and cycle >= max_cycles):
+            break
+        time.sleep(interval_seconds)
+
+    return processed_outcomes
 
 
 def _resolve_portal_creds(args: argparse.Namespace) -> tuple[str, str, str]:
@@ -260,6 +442,41 @@ def main() -> None:
     p_close.add_argument("--show-browser", action="store_true", help=argparse.SUPPRESS)
     p_close.add_argument("--headless", action="store_true", help="Run browser in background without showing window")
 
+    p_watch = sub.add_parser(
+        "watch",
+        help="Continuously poll SQL Server for Stage 3 pending Creation requests, create users on agent, and close UAM",
+    )
+    p_watch.add_argument("--db-conn", default="")
+    p_watch.add_argument("--portal-url", default="")
+    p_watch.add_argument("--portal-user", default="")
+    p_watch.add_argument("--portal-password", default="")
+    p_watch.add_argument("--category", default="APPLICATIONS")
+    p_watch.add_argument(
+        "--interval",
+        type=int,
+        default=int(os.getenv("POLL_INTERVAL_SECONDS", "15")),
+        help="Polling interval in seconds (default: 15)",
+    )
+    p_watch.add_argument("--once", action="store_true", help="Run one poll cycle and exit")
+    p_watch.add_argument("--max-cycles", type=int, default=None)
+    p_watch.add_argument("--cooldown", type=int, default=300)
+    p_watch.add_argument(
+        "--default-password",
+        default=os.getenv("PORTAL_DEFAULT_USER_PASSWORD", "Test@123"),
+    )
+    p_watch.add_argument(
+        "--email-domain",
+        default=os.getenv("PORTAL_EMAIL_DOMAIN", "serum.local"),
+    )
+    p_watch.add_argument("--skip-close-uam", action="store_true")
+    p_watch.add_argument("--close-if-exists", action="store_true")
+    p_watch.add_argument("--auth-provided", default="Yes", choices=["Yes", "No"])
+    p_watch.add_argument("--requester-notified", default="Yes", choices=["Yes", "No"])
+    p_watch.add_argument("--action-date", default="")
+    p_watch.add_argument("--remarks", default="")
+    p_watch.add_argument("--no-approve", action="store_true")
+    p_watch.add_argument("--headless", action="store_true")
+
     args = parser.parse_args()
 
     if args.cmd == "sql-requests":
@@ -276,6 +493,40 @@ def main() -> None:
         )
         _save_json(OUTPUT_DIR / "sql_stage3_requests.json", rows)
         print(json.dumps({"source": "sql", "count": len(rows), "requests": rows}, indent=2, ensure_ascii=False))
+        return
+
+    if args.cmd == "watch":
+        conn_str = (args.db_conn or os.getenv("UAM_DB_CONN_STR", "")).strip()
+        if not conn_str:
+            raise SystemExit("UAM_DB_CONN_STR is required (pass --db-conn or set it in controller/.env).")
+        if not args.url or not args.api_key:
+            raise SystemExit("AGENT_URL and AGENT_API_KEY are required in controller/.env.")
+        portal_creds = None if args.skip_close_uam else _resolve_portal_creds(args)
+        client = RemoteDesktopClient(base_url=args.url, api_key=args.api_key)
+        try:
+            run_stage3_watch(
+                conn_str=conn_str,
+                client=client,
+                agent_url=args.url,
+                category=args.category,
+                interval_seconds=args.interval,
+                once=args.once,
+                max_cycles=args.max_cycles,
+                retry_cooldown_seconds=args.cooldown,
+                default_password=args.default_password,
+                email_domain=args.email_domain,
+                skip_close_uam=args.skip_close_uam,
+                close_if_exists=args.close_if_exists,
+                auth_provided=args.auth_provided,
+                requester_notified=args.requester_notified,
+                action_date=args.action_date,
+                remarks=args.remarks,
+                submit_approve=not args.no_approve,
+                headless=args.headless,
+                portal_creds=portal_creds,
+            )
+        except KeyboardInterrupt:
+            _log("Watcher stopped by user.")
         return
 
     if args.cmd == "portal-requests":
@@ -297,6 +548,49 @@ def main() -> None:
     if args.cmd == "create-user" and not args.user_id:
         conn_str = (args.db_conn or os.getenv("UAM_DB_CONN_STR", "")).strip()
         source = args.source or ("sql" if conn_str else "general")
+
+        if source == "sql" and not (
+            args.user_name or args.password or args.address or args.email or args.enabled or args.role or args.dry_run
+        ):
+            if not args.url or not args.api_key:
+                raise SystemExit("AGENT_URL and AGENT_API_KEY are required in controller/.env.")
+            _log("Fetching Stage 3 pending Creation requests from SQL Server ...")
+            sql_rows = fetch_stage3_pending_requests(
+                conn_str,
+                request_type="Creation",
+                parent_id=args.parent_id,
+                category=args.category,
+            )
+            if not sql_rows:
+                raise SystemExit(
+                    f"No Stage 3 pending Creation requests found in SQL Server "
+                    f"(category={args.category!r}, parent_id={args.parent_id!r})."
+                )
+            if args.request_index < 0 or args.request_index >= len(sql_rows):
+                raise SystemExit(
+                    f"request_index={args.request_index} out of range (found {len(sql_rows)} SQL requests)."
+                )
+            selected_row = sql_rows[args.request_index]
+            portal_creds = None if args.skip_close_uam else _resolve_portal_creds(args)
+            client = RemoteDesktopClient(base_url=args.url, api_key=args.api_key)
+            output_payload = _process_sql_request(
+                selected_row=selected_row,
+                client=client,
+                agent_url=args.url,
+                default_password=args.default_password,
+                email_domain=args.email_domain,
+                skip_close_uam=args.skip_close_uam,
+                close_if_exists=args.close_if_exists,
+                auth_provided=args.auth_provided,
+                requester_notified=args.requester_notified,
+                action_date=args.action_date,
+                remarks=args.remarks,
+                submit_approve=not args.no_approve,
+                headless=args.headless,
+                portal_creds=portal_creds,
+            )
+            print(json.dumps(output_payload, indent=2, ensure_ascii=False))
+            return
 
         if source == "sql":
             if not conn_str:
