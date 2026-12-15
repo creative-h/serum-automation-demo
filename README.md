@@ -13,7 +13,7 @@ Remote desktop automation demo for **Serum** (`serum-automation-demo`). Connects
 - **`controller/`** (runs on your local controller machine):
   - `db_client.py` — Queries `Encube_PRD_Server` SQL Server for Stage 3 pending (`approvar_stage = 3 AND approvar_status = 'P'`) Creation rows and closes completed requests via stored procedure `dbo.USP_uamclosure` (remark: `Serum Automation Agent`)
   - `portal_client.py` — Uses Playwright for web portal inspection/approval when `--close-method portal` or `--source general|myrequest` is used
-  - `client.py` — Orchestrates SQL Stage 3 / portal extraction + remote desktop agent calls + UAM closure via `X-API-Key` auth
+  - `client.py` — Orchestrates SQL Stage 3 / portal extraction + remote desktop agent calls + UAM closure via `X-API-Key` auth (if the user already exists on the desktop app, UAM still closes and notes it in the remark)
 
 ---
 

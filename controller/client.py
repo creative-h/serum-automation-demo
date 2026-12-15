@@ -137,6 +137,13 @@ def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def _build_closure_remark(base_remark: str, agent_status: str | None) -> str:
+    clean = (base_remark or os.getenv("UAM_CLOSURE_REMARK", "") or "Serum Automation Agent").strip()
+    if agent_status == "already_exists":
+        return f"{clean} (User already exists in Stock Management System)"
+    return clean
+
+
 def _process_sql_request(
     *,
     selected_row: dict[str, str],
@@ -169,16 +176,19 @@ def _process_sql_request(
     _log(f"Desktop agent response: status={agent_res.get('status')!r}, verified={agent_res.get('verified')}")
     safe_mapped = {**mapped, "password": "***"}
 
-    final_remark = (remarks or os.getenv("UAM_CLOSURE_REMARK", "") or "Serum Automation Agent").strip()
+    agent_status = agent_res.get("status")
+    final_remark = _build_closure_remark(remarks, agent_status)
+
     match_name = f"{selected_row.get('FirstName', '')} {selected_row.get('LastName', '')}".strip()
     match_system = selected_row.get("systemid") or selected_row.get("systemname") or ""
 
     can_close = (
         not skip_close_uam
         and submit_approve
+        and bool(agent_res.get("verified"))
         and (
-            (agent_res.get("status") == "created" and agent_res.get("verified"))
-            or (close_if_exists and agent_res.get("status") == "already_exists")
+            agent_status == "created"
+            or (close_if_exists and agent_status == "already_exists")
         )
     )
     if can_close:
@@ -285,7 +295,7 @@ def run_stage3_watch(
     default_password: str = "Test@123",
     email_domain: str = "serum.local",
     skip_close_uam: bool = False,
-    close_if_exists: bool = False,
+    close_if_exists: bool = True,
     close_method: str = "sp",
     created_by: str = "auto",
     auth_provided: str = "Yes",
@@ -459,7 +469,13 @@ def main() -> None:
     p_create.add_argument(
         "--close-if-exists",
         action="store_true",
-        help="Close UAM even if the user already existed on the desktop app",
+        default=True,
+        help=argparse.SUPPRESS,
+    )
+    p_create.add_argument(
+        "--skip-if-exists",
+        action="store_true",
+        help="Skip closing UAM if the user already exists on the desktop app",
     )
     p_create.add_argument("--auth-provided", default="Yes", choices=["Yes", "No"])
     p_create.add_argument("--requester-notified", default="Yes", choices=["Yes", "No"])
@@ -544,7 +560,8 @@ def main() -> None:
         default=os.getenv("PORTAL_EMAIL_DOMAIN", "serum.local"),
     )
     p_watch.add_argument("--skip-close-uam", action="store_true")
-    p_watch.add_argument("--close-if-exists", action="store_true")
+    p_watch.add_argument("--close-if-exists", action="store_true", default=True, help=argparse.SUPPRESS)
+    p_watch.add_argument("--skip-if-exists", action="store_true", help="Skip closing UAM if user already exists")
     p_watch.add_argument("--close-method", default="sp", choices=["sp", "portal"])
     p_watch.add_argument(
         "--created-by",
@@ -603,7 +620,7 @@ def main() -> None:
                 default_password=args.default_password,
                 email_domain=args.email_domain,
                 skip_close_uam=args.skip_close_uam,
-                close_if_exists=args.close_if_exists,
+                close_if_exists=not args.skip_if_exists,
                 close_method=args.close_method,
                 created_by=args.created_by,
                 auth_provided=args.auth_provided,
@@ -674,7 +691,7 @@ def main() -> None:
                 default_password=args.default_password,
                 email_domain=args.email_domain,
                 skip_close_uam=args.skip_close_uam,
-                close_if_exists=args.close_if_exists,
+                close_if_exists=not args.skip_if_exists,
                 close_method=args.close_method,
                 created_by=args.created_by,
                 auth_provided=args.auth_provided,
@@ -787,13 +804,16 @@ def main() -> None:
         safe_mapped = {**mapped, "password": "***"}
 
         uam_result: dict[str, Any]
+        agent_status = agent_res.get("status")
+        final_remark = _build_closure_remark(args.remarks, agent_status)
         can_close = (
             not args.skip_close_uam
             and has_close_uam
             and (sr_no or match_name)
+            and bool(agent_res.get("verified"))
             and (
-                (agent_res.get("status") == "created" and agent_res.get("verified"))
-                or (args.close_if_exists and agent_res.get("status") == "already_exists")
+                agent_status == "created"
+                or (not args.skip_if_exists and agent_status == "already_exists")
             )
         )
         if can_close:
@@ -810,7 +830,7 @@ def main() -> None:
                 authorization_provided=args.auth_provided,
                 requester_notified=args.requester_notified,
                 action_date=args.action_date,
-                remarks=args.remarks,
+                remarks=final_remark,
                 submit_approve=not args.no_approve,
                 headless=args.headless,
             )

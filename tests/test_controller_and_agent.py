@@ -380,6 +380,51 @@ class TestAutomationHelpers(unittest.TestCase):
         self.assertEqual(params[13], "15 Dec 2026")
         mock_conn.__enter__.return_value.commit.assert_called_once()
 
+    def test_run_stage3_watch_closes_when_already_exists_with_remark(self) -> None:
+        sample_row = {
+            "Parentid": "UP000005338",
+            "Childid": "UC000005485",
+            "RequestCategory": "APPLICATIONS",
+            "location": "MUMBAI",
+            "RequestType": "Creation",
+            "ADdocid": "Nitin.s",
+            "FirstName": "Nitin",
+            "LastName": "Shastri",
+            "Department": "IT",
+            "JobLocation": "MUMBAI",
+            "UserHODemailid": "hod@example.com",
+            "systemid": "EEI/QC/083",
+            "systemname": "DENSITY METER",
+            "systemRole": "Operator",
+        }
+        mock_client = unittest.mock.MagicMock()
+        mock_client.create_user.return_value = {"status": "already_exists", "created": False, "verified": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch("controller.client.OUTPUT_DIR", Path(tmp)),
+                patch("controller.client.fetch_stage3_pending_requests", return_value=[sample_row]),
+                patch("controller.client.resolve_stage3_approver", return_value="ApplicationAdmin1"),
+                patch(
+                    "controller.client.close_uam_via_sp",
+                    return_value={"status": "closed_via_sp"},
+                ) as mock_close,
+            ):
+                outcomes = run_stage3_watch(
+                    conn_str="SERVER=x;",
+                    client=mock_client,
+                    agent_url="http://127.0.0.1:8765",
+                    once=True,
+                    close_method="sp",
+                )
+
+        self.assertEqual(len(outcomes), 1)
+        mock_close.assert_called_once()
+        self.assertEqual(
+            mock_close.call_args.kwargs["remark"],
+            "Serum Automation Agent (User already exists in Stock Management System)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
