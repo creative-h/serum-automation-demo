@@ -26,6 +26,7 @@ from agent.config import AgentSettings
 from agent.desktop_info import collect_desktop_info
 from agent.stock_automation import read_cell_value
 from controller.client import RemoteDesktopClient, _load_dotenv_file, _save_users_outputs
+from controller.db_client import map_sql_request_to_agent_user, normalize_odbc_conn_str
 from controller.portal_client import map_portal_request_to_agent_user
 
 
@@ -255,6 +256,38 @@ class TestAutomationHelpers(unittest.TestCase):
         self.assertEqual(mapped2["address"], "PUNE")
         self.assertEqual(mapped2["role"], "Normal")
         self.assertEqual(mapped2["enabled"], "N")
+
+    def test_sql_conn_normalize_and_mapping(self) -> None:
+        raw = "SERVER=185.131.55.105,1433\\MSSQLSERVER2019;Initial Catalog=Encube_PRD_Server;uid=uamuser;pwd=secret;"
+        norm = normalize_odbc_conn_str(raw)
+        self.assertIn("DRIVER={SQL Server}", norm)
+        self.assertIn("SERVER=185.131.55.105,1433", norm)
+        self.assertIn("DATABASE=Encube_PRD_Server", norm)
+        self.assertIn("UID=uamuser", norm)
+        self.assertIn("PWD=secret", norm)
+
+        sql_row = {
+            "Parentid": "UP000005338",
+            "Childid": "UC000005485",
+            "RequestCategory": "APPLICATIONS",
+            "location": "MUMBAI",
+            "RequestType": "Creation",
+            "ADdocid": "Nitin.s",
+            "FirstName": "Nitin",
+            "LastName": "Shastri",
+            "Department": "Information Technology",
+            "JobLocation": "MUMBAI",
+            "UserHODemailid": "jayesh.mishra@swastisolutions.com",
+            "systemRole": "Operator",
+        }
+        mapped = map_sql_request_to_agent_user(sql_row, default_password="pw1")
+        self.assertEqual(mapped["user_id"], "Nitin.s")
+        self.assertEqual(mapped["user_name"], "Nitin Shastri")
+        self.assertEqual(mapped["address"], "Information Technology, MUMBAI")
+        self.assertEqual(mapped["email"], "jayesh.mishra@swastisolutions.com")
+        self.assertEqual(mapped["role"], "Normal")
+        self.assertEqual(mapped["enabled"], "Y")
+        self.assertEqual(mapped["password"], "pw1")
 
 
 if __name__ == "__main__":

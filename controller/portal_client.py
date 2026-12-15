@@ -417,7 +417,9 @@ def close_uam_and_approve(
     login_url: str,
     username: str,
     password: str,
-    sr_no: str,
+    sr_no: str | None = None,
+    match_name: str = "",
+    match_system: str = "",
     app_username: str,
     app_password: str,
     authorization_provided: str = "Yes",
@@ -442,13 +444,38 @@ def close_uam_and_approve(
         try:
             _login_to_portal(page, login_url, username, password)
             rows = _search_general_requests(page, base_url, request_type="Creation")
-            target = next((r for r in rows if r["sr_no"] == str(sr_no)), None)
-            if target is None or not target.get("action_id"):
-                raise RuntimeError(
-                    f"Creation request Sr. No. {sr_no!r} not found in GeneralRequest."
-                )
 
-            _log(f"Selecting Sr. No. {sr_no} for UAM closure ...")
+            target = None
+            if sr_no is not None:
+                target = next((r for r in rows if r["sr_no"] == str(sr_no)), None)
+            elif match_name:
+                name_matches = [
+                    r for r in rows if r.get("name", "").lower() == match_name.strip().lower()
+                ]
+                if match_system and name_matches:
+                    target = next(
+                        (
+                            r for r in name_matches
+                            if match_system.lower() in r.get("system_name", "").lower()
+                        ),
+                        name_matches[0],
+                    )
+                elif name_matches:
+                    target = name_matches[0]
+
+            if target is None or not target.get("action_id"):
+                return {
+                    "status": "not_in_approver_queue",
+                    "sr_no": sr_no,
+                    "match_name": match_name,
+                    "reason": (
+                        f"Creation request (sr_no={sr_no!r}, name={match_name!r}) "
+                        f"is not in GeneralRequest queue for portal user {username!r}."
+                    ),
+                }
+
+            resolved_sr_no = target["sr_no"]
+            _log(f"Selecting Sr. No. {resolved_sr_no} ({target.get('name', '')}) for UAM closure ...")
             with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
                 page.click(f"#{target['action_id']}")
 
@@ -506,7 +533,7 @@ def close_uam_and_approve(
 
             return {
                 "status": "approved" if submit_approve else "filled_not_approved",
-                "sr_no": str(sr_no),
+                "sr_no": str(resolved_sr_no),
                 "authorization_provided": authorization_provided,
                 "requester_notified": requester_notified,
                 "action_perform_date": date_used,

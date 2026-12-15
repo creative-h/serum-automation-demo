@@ -11,8 +11,9 @@ Remote desktop automation demo for **Serum** (`serum-automation-demo`). Connects
   - `GET /users/dropdowns` — Reads valid `cmb_Enabled` and `cmb_Role` options
   - `POST /users` — Creates a new user in `User Master` (`frm_user`), dismisses popups, and verifies the record in `User List`
 - **`controller/`** (runs on your local controller machine):
-  - `portal_client.py` — Uses Playwright to log into eAIMS, open **Approvals -> General Request** (`/GeneralRequest`, or `/MyRequest` with `--source myrequest`), pick a **Creation** request, map its fields to the desktop agent, and after successful creation click **Close UAM** (`/ITAdmin`) -> fill `Authorization Provided`, `Requester Notified`, `Action Perform date`, `Application Username`, `Password`, `Remarks` -> click **Approve** + e-Signature (`ElectronicSignwithoutRemarks`)
-  - `client.py` — Orchestrates portal extraction + remote desktop agent calls via `X-API-Key` auth
+  - `db_client.py` — Queries `Encube_PRD_Server` SQL Server for Stage 3 pending (`approvar_stage = 3 AND approvar_status = 'P'`) Creation rows after Stage 2 approval
+  - `portal_client.py` — Uses Playwright to log into eAIMS, open **Approvals -> General Request** (`/GeneralRequest`, or `/MyRequest` with `--source myrequest`), pick a **Creation** request, and after successful desktop creation click **Close UAM** (`/ITAdmin`) -> fill `Authorization Provided`, `Requester Notified`, `Action Perform date`, `Application Username`, `Password`, `Remarks` -> click **Approve** + e-Signature (`ElectronicSignwithoutRemarks`)
+  - `client.py` — Orchestrates SQL Stage 3 / portal extraction + remote desktop agent calls via `X-API-Key` auth
 
 ---
 
@@ -51,23 +52,26 @@ Remote desktop automation demo for **Serum** (`serum-automation-demo`). Connects
    PORTAL_PASSWORD=<portal-password>
    PORTAL_DEFAULT_USER_PASSWORD=<default-password-for-created-users>
    PORTAL_EMAIL_DOMAIN=serum.local
+   UAM_DB_CONN_STR=SERVER=<SQL_HOST>,1433;Initial Catalog=Encube_PRD_Server;uid=<DB_USER>;pwd=<DB_PASSWORD>;
    ```
 3. Check agent connectivity and fetch desktop/app details + existing users:
    ```powershell
    python controller/client.py health
    python controller/client.py fetch-all
    ```
-4. Preview **Creation** requests from eAIMS **Approvals -> General Request** (default) or **My Request**:
+4. Preview Stage 3 pending **Creation** requests from SQL Server (or from the web portal):
    ```powershell
+   python controller/client.py sql-requests
    python controller/client.py portal-requests
-   python controller/client.py portal-requests --source myrequest
    ```
-5. Fetch one Creation request from eAIMS, create that user on the remote desktop agent, and automatically close UAM + approve on `/ITAdmin`:
+5. Fetch a Stage 3 pending Creation request (from SQL Server when `UAM_DB_CONN_STR` is set, or pass `--source general`), create that user on the remote desktop agent, and automatically close UAM + approve on `/ITAdmin` if present in your portal queue:
    ```powershell
    python controller/client.py create-user
    ```
    Useful optional flags:
-   - `--dry-run` — Fetch and map the portal request without calling the agent or closing UAM
+   - `--source sql|general|myrequest` — Choose request source (`sql` is default when `UAM_DB_CONN_STR` is set)
+   - `--parent-id UP000005338` — Pick a specific SQL request by `Parentid`
+   - `--dry-run` — Fetch and map the request without calling the agent or closing UAM
    - `--no-approve` — Fill the `/ITAdmin` UAM closure fields without clicking `Approve`
    - `--skip-close-uam` — Create the user on the desktop app without closing UAM
    - `--request-index 1` or `--sr-no 2` — Pick a specific Creation request row

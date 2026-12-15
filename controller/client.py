@@ -17,6 +17,10 @@ PROJECT_ROOT = CONTROLLER_DIR.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from controller.db_client import (
+    fetch_stage3_pending_requests,
+    map_sql_request_to_agent_user,
+)
 from controller.portal_client import (
     close_uam_and_approve,
     fetch_creation_request_detail,
@@ -163,14 +167,30 @@ def main() -> None:
     p_portal.add_argument("--show-browser", action="store_true", help=argparse.SUPPRESS)
     p_portal.add_argument("--headless", action="store_true", help="Run browser in background without showing window")
 
+    p_sql = sub.add_parser(
+        "sql-requests",
+        help="List Stage 3 pending UAM requests from Encube_PRD_Server SQL database",
+    )
+    p_sql.add_argument("--db-conn", default="")
+    p_sql.add_argument("--request-type", default="Creation")
+    p_sql.add_argument("--category", default="ALL")
+    p_sql.add_argument("--parent-id", default=None)
+
     p_create = sub.add_parser(
         "create-user",
-        help="Fetch one Creation request from eAIMS portal (default) or use manual flags, then create user on agent",
+        help="Fetch one Creation request (SQL Stage 3 by default when UAM_DB_CONN_STR is set, or portal) and create user on agent",
     )
+    p_create.add_argument("--db-conn", default="")
+    p_create.add_argument("--parent-id", default=None)
     p_create.add_argument("--portal-url", default="")
     p_create.add_argument("--portal-user", default="")
     p_create.add_argument("--portal-password", default="")
-    p_create.add_argument("--source", default="general", choices=["general", "myrequest"])
+    p_create.add_argument(
+        "--source",
+        default="",
+        choices=["", "sql", "general", "myrequest"],
+        help="Request source: sql (default when UAM_DB_CONN_STR is set), general, or myrequest",
+    )
     p_create.add_argument("--status-filter", default="All")
     p_create.add_argument("--category", default="APPLICATIONS")
     p_create.add_argument("--pending-with", default="")
@@ -242,6 +262,22 @@ def main() -> None:
 
     args = parser.parse_args()
 
+    if args.cmd == "sql-requests":
+        conn_str = (args.db_conn or os.getenv("UAM_DB_CONN_STR", "")).strip()
+        if not conn_str:
+            raise SystemExit("UAM_DB_CONN_STR is required (pass --db-conn or set it in controller/.env).")
+        req_type = "" if args.request_type.upper() == "ALL" else args.request_type
+        _log(f"Querying Stage 3 pending requests from SQL Server (RequestType={args.request_type}) ...")
+        rows = fetch_stage3_pending_requests(
+            conn_str,
+            request_type=req_type,
+            parent_id=args.parent_id,
+            category=args.category,
+        )
+        _save_json(OUTPUT_DIR / "sql_stage3_requests.json", rows)
+        print(json.dumps({"source": "sql", "count": len(rows), "requests": rows}, indent=2, ensure_ascii=False))
+        return
+
     if args.cmd == "portal-requests":
         login_url, p_user, p_pass = _resolve_portal_creds(args)
         rows = list_creation_requests(
@@ -259,25 +295,75 @@ def main() -> None:
         return
 
     if args.cmd == "create-user" and not args.user_id:
-        login_url, p_user, p_pass = _resolve_portal_creds(args)
-        portal_req = fetch_creation_request_detail(
-            login_url=login_url,
-            username=p_user,
-            password=p_pass,
-            source=args.source,
-            status_filter=args.status_filter,
-            category_filter=args.category,
-            pending_with_filter=args.pending_with,
-            request_index=args.request_index,
-            sr_no=args.sr_no,
-            headless=args.headless,
-        )
-        _save_json(OUTPUT_DIR / "last_portal_request.json", portal_req)
-        mapped = map_portal_request_to_agent_user(
-            portal_req,
-            default_password=args.default_password,
-            email_domain=args.email_domain,
-        )
+        conn_str = (args.db_conn or os.getenv("UAM_DB_CONN_STR", "")).strip()
+        source = args.source or ("sql" if conn_str else "general")
+
+        if source == "sql":
+            if not conn_str:
+                raise SystemExit("UAM_DB_CONN_STR is required for --source sql.")
+            _log("Fetching Stage 3 pending Creation requests from SQL Server ...")
+            sql_rows = fetch_stage3_pending_requests(
+                conn_str,
+                request_type="Creation",
+                parent_id=args.parent_id,
+                category=args.category,
+            )
+            if not sql_rows:
+                raise SystemExit(
+                    f"No Stage 3 pending Creation requests found in SQL Server "
+                    f"(category={args.category!r}, parent_id={args.parent_id!r})."
+                )
+            if args.request_index < 0 or args.request_index >= len(sql_rows):
+                raise SystemExit(
+                    f"request_index={args.request_index} out of range (found {len(sql_rows)} SQL requests)."
+                )
+            selected_row = sql_rows[args.request_index]
+            _save_json(OUTPUT_DIR / "last_sql_request.json", selected_row)
+            mapped = map_sql_request_to_agent_user(
+                selected_row,
+                default_password=args.default_password,
+                email_domain=args.email_domain,
+            )
+            request_meta: dict[str, Any] = {
+                "source": "sql",
+                "parent_id": selected_row.get("Parentid"),
+                "child_id": selected_row.get("Childid"),
+                "sql_request": selected_row,
+            }
+            match_name = f"{selected_row.get('FirstName', '')} {selected_row.get('LastName', '')}".strip()
+            match_system = selected_row.get("systemid") or selected_row.get("systemname") or ""
+            sr_no = args.sr_no
+            has_close_uam = True
+        else:
+            login_url, p_user, p_pass = _resolve_portal_creds(args)
+            portal_req = fetch_creation_request_detail(
+                login_url=login_url,
+                username=p_user,
+                password=p_pass,
+                source=source,
+                status_filter=args.status_filter,
+                category_filter=args.category,
+                pending_with_filter=args.pending_with,
+                request_index=args.request_index,
+                sr_no=args.sr_no,
+                headless=args.headless,
+            )
+            _save_json(OUTPUT_DIR / "last_portal_request.json", portal_req)
+            mapped = map_portal_request_to_agent_user(
+                portal_req,
+                default_password=args.default_password,
+                email_domain=args.email_domain,
+            )
+            sr_no = portal_req.get("summary_row", {}).get("sr_no")
+            request_meta = {
+                "source": source,
+                "sr_no": sr_no,
+                "portal_request": portal_req,
+            }
+            match_name = portal_req.get("summary_row", {}).get("name", "")
+            match_system = portal_req.get("summary_row", {}).get("system_name", "")
+            has_close_uam = bool(portal_req.get("has_close_uam_button"))
+
         if args.user_name:
             mapped["user_name"] = args.user_name
         if args.password:
@@ -295,7 +381,7 @@ def main() -> None:
             safe_mapped = {**mapped, "password": "***"}
             print(
                 json.dumps(
-                    {"portal_request": portal_req, "mapped_user": safe_mapped},
+                    {**request_meta, "mapped_user": safe_mapped},
                     indent=2,
                     ensure_ascii=False,
                 )
@@ -311,22 +397,24 @@ def main() -> None:
         safe_mapped = {**mapped, "password": "***"}
 
         uam_result: dict[str, Any]
-        sr_no = portal_req.get("summary_row", {}).get("sr_no")
         can_close = (
             not args.skip_close_uam
-            and portal_req.get("has_close_uam_button")
-            and sr_no
+            and has_close_uam
+            and (sr_no or match_name)
             and (
                 (agent_res.get("status") == "created" and agent_res.get("verified"))
                 or (args.close_if_exists and agent_res.get("status") == "already_exists")
             )
         )
         if can_close:
+            login_url, p_user, p_pass = _resolve_portal_creds(args)
             uam_result = close_uam_and_approve(
                 login_url=login_url,
                 username=p_user,
                 password=p_pass,
-                sr_no=str(sr_no),
+                sr_no=str(sr_no) if sr_no else None,
+                match_name=match_name,
+                match_system=match_system,
                 app_username=mapped["user_id"],
                 app_password=mapped["password"],
                 authorization_provided=args.auth_provided,
@@ -343,24 +431,24 @@ def main() -> None:
                     "skip_close_uam flag set"
                     if args.skip_close_uam
                     else "Close UAM button not present on this request stage"
-                    if not portal_req.get("has_close_uam_button")
+                    if not has_close_uam
                     else f"Desktop agent status was {agent_res.get('status')!r} (verified={agent_res.get('verified')})"
                 ),
             }
 
-        print(
-            json.dumps(
-                {
-                    "source": args.source,
-                    "sr_no": sr_no,
-                    "mapped_user": safe_mapped,
-                    "agent_response": agent_res,
-                    "uam_closure": uam_result,
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-        )
+        output_payload = {
+            "source": source,
+            "mapped_user": safe_mapped,
+            "agent_response": agent_res,
+            "uam_closure": uam_result,
+        }
+        if "parent_id" in request_meta:
+            output_payload["parent_id"] = request_meta["parent_id"]
+            output_payload["child_id"] = request_meta["child_id"]
+        if "sr_no" in request_meta:
+            output_payload["sr_no"] = request_meta["sr_no"]
+
+        print(json.dumps(output_payload, indent=2, ensure_ascii=False))
         return
 
     if args.cmd == "close-uam":
