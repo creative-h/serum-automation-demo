@@ -132,6 +132,113 @@ def find_app_pid() -> int | None:
     return elems[0].process_id if elems else None
 
 
+def _get_windows_idle_seconds() -> float | None:
+    """Return seconds since last keyboard/mouse input in the current Windows session."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+        lii = LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
+            return None
+        tick_ms = ctypes.windll.kernel32.GetTickCount()
+        elapsed_ms = (tick_ms - lii.dwTime) & 0xFFFFFFFF
+        return round(elapsed_ms / 1000.0, 2)
+    except Exception:
+        return None
+
+
+def _is_process_running(exe_name: str = "StockManagementSystem.exe") -> bool:
+    """Check via tasklist if the desktop executable has any active OS process."""
+    try:
+        res = subprocess.run(
+            ["tasklist", "/FI", f"IMAGENAME eq {exe_name}", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        return exe_name.lower() in (res.stdout or "").lower()
+    except Exception:
+        return False
+
+
+def get_app_status(settings: AgentSettings) -> dict[str, Any]:
+    """Check whether StockManagementSystem.exe is running and whether a user is logged in."""
+    Application, _ = _require_pywinauto()
+    pid = find_app_pid()
+    idle_seconds = _get_windows_idle_seconds()
+
+    if not pid:
+        proc_running = _is_process_running(Path(settings.exe_path).name)
+        return {
+            "running": proc_running,
+            "logged_in": False,
+            "state": "starting_or_background" if proc_running else "not_running",
+            "pid": None,
+            "open_windows": [],
+            "idle_seconds": idle_seconds,
+        }
+
+    app_w32 = Application(backend="win32").connect(process=pid, timeout=5)
+    open_windows: list[str] = []
+    for auto_id in ("frm_Login", "frm_Main", "frm_userlist", "frm_user"):
+        try:
+            if app_w32.window(auto_id=auto_id).exists(timeout=0.2):
+                open_windows.append(auto_id)
+        except Exception:
+            pass
+
+    logged_in = any(w in open_windows for w in ("frm_Main", "frm_userlist", "frm_user"))
+    state = "logged_in" if logged_in else "login_screen"
+    return {
+        "running": True,
+        "logged_in": logged_in,
+        "state": state,
+        "pid": pid,
+        "open_windows": open_windows,
+        "idle_seconds": idle_seconds,
+    }
+
+
+def logout_or_close_app(settings: AgentSettings) -> dict[str, Any]:
+    """Close StockManagementSystem windows cleanly after an automated run."""
+    Application, _ = _require_pywinauto()
+    pid = find_app_pid()
+    if not pid:
+        return {"closed": True, "state": "not_running"}
+
+    app_w32 = Application(backend="win32").connect(process=pid, timeout=5)
+    dismiss_popups(app_w32)
+
+    frm_user = app_w32.window(auto_id="frm_user")
+    if frm_user.exists(timeout=0.3):
+        _click_win32_nonblocking(frm_user.child_window(auto_id="btn_Close"))
+        time.sleep(0.4)
+
+    for auto_id in ("frm_userlist", "frm_Main"):
+        win = app_w32.window(auto_id=auto_id)
+        if win.exists(timeout=0.3):
+            win.wrapper_object().post_message(0x0010, 0, 0)  # WM_CLOSE
+            time.sleep(0.5)
+            dismiss_popups(app_w32)
+
+    frm_login = app_w32.window(auto_id="frm_Login")
+    if frm_login.exists(timeout=0.3):
+        _click_win32_nonblocking(frm_login.child_window(auto_id="btn_Close"))
+        time.sleep(0.5)
+        dismiss_popups(app_w32)
+
+    status_after = get_app_status(settings)
+    return {"closed": not status_after["logged_in"], **status_after}
+
+
 def get_or_start_pid(settings: AgentSettings, timeout: int = 15) -> int:
     """Attach to an existing StockManagementSystem window or launch the EXE."""
     pid = find_app_pid()
@@ -364,6 +471,9 @@ def create_user(
         None,
     )
     if duplicate is not None:
+        if settings.auto_logout_after_task:
+            _log("User already exists; auto-closing StockManagementSystem...")
+            logout_or_close_app(settings)
         return {
             "status": "already_exists",
             "created": False,
@@ -402,6 +512,10 @@ def create_user(
         (u for u in updated if u.get("UserID", "").lower() == user_id.lower()),
         None,
     )
+    if settings.auto_logout_after_task:
+        _log("Auto-closing StockManagementSystem after task completion...")
+        logout_or_close_app(settings)
+
     return {
         "status": "created" if matched else "unverified",
         "created": True,

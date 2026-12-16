@@ -31,6 +31,7 @@ from controller.client import (
     _load_dotenv_file,
     _save_users_outputs,
     run_stage3_watch,
+    wait_until_user_logged_out,
 )
 from controller.db_client import (
     close_uam_via_sp,
@@ -317,6 +318,7 @@ class TestAutomationHelpers(unittest.TestCase):
             "systemRole": "Operator",
         }
         mock_client = unittest.mock.MagicMock()
+        mock_client.app_status.return_value = {"running": False, "logged_in": False, "state": "not_running"}
         mock_client.create_user.return_value = {"status": "created", "verified": True}
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -398,6 +400,7 @@ class TestAutomationHelpers(unittest.TestCase):
             "systemRole": "Operator",
         }
         mock_client = unittest.mock.MagicMock()
+        mock_client.app_status.return_value = {"running": False, "logged_in": False, "state": "not_running"}
         mock_client.create_user.return_value = {"status": "already_exists", "created": False, "verified": True}
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -424,6 +427,62 @@ class TestAutomationHelpers(unittest.TestCase):
             mock_close.call_args.kwargs["remark"],
             "Serum Automation Agent (User already exists in Stock Management System)",
         )
+
+    def test_wait_until_user_logged_out_and_watch_waits_for_logout(self) -> None:
+        mock_client = unittest.mock.MagicMock()
+        mock_client.app_status.side_effect = [
+            {"running": True, "logged_in": True, "state": "logged_in", "open_windows": ["frm_Main"]},
+            {"running": True, "logged_in": False, "state": "login_screen", "open_windows": ["frm_Login"]},
+        ]
+        with patch("controller.client.time.sleep"):
+            final_status = wait_until_user_logged_out(mock_client, poll_interval=1)
+        self.assertFalse(final_status["logged_in"])
+        self.assertEqual(mock_client.app_status.call_count, 2)
+
+        sample_row = {
+            "Parentid": "UP000005338",
+            "Childid": "UC000005485",
+            "RequestCategory": "APPLICATIONS",
+            "location": "MUMBAI",
+            "RequestType": "Creation",
+            "ADdocid": "Nitin.s",
+            "FirstName": "Nitin",
+            "LastName": "Shastri",
+            "Department": "IT",
+            "JobLocation": "MUMBAI",
+            "UserHODemailid": "hod@example.com",
+            "systemid": "EEI/QC/083",
+            "systemname": "DENSITY METER",
+            "systemRole": "Operator",
+        }
+        watch_client = unittest.mock.MagicMock()
+        # Cycle 1: user is logged in -> skips; Cycle 2: user logged out -> proceeds.
+        watch_client.app_status.side_effect = [
+            {"running": True, "logged_in": True, "state": "logged_in", "open_windows": ["frm_Main"]},
+            {"running": False, "logged_in": False, "state": "not_running", "open_windows": []},
+            {"running": False, "logged_in": False, "state": "not_running", "open_windows": []},
+        ]
+        watch_client.create_user.return_value = {"status": "created", "verified": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch("controller.client.OUTPUT_DIR", Path(tmp)),
+                patch("controller.client.fetch_stage3_pending_requests", return_value=[sample_row]),
+                patch("controller.client.resolve_stage3_approver", return_value="ApplicationAdmin1"),
+                patch("controller.client.close_uam_via_sp", return_value={"status": "closed_via_sp"}),
+                patch("controller.client.time.sleep"),
+            ):
+                outcomes = run_stage3_watch(
+                    conn_str="SERVER=x;",
+                    client=watch_client,
+                    agent_url="http://127.0.0.1:8765",
+                    max_cycles=2,
+                    interval_seconds=1,
+                    close_method="sp",
+                    wait_for_logout=True,
+                )
+        self.assertEqual(len(outcomes), 1)
+        watch_client.create_user.assert_called_once()
 
 
 if __name__ == "__main__":

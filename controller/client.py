@@ -79,6 +79,12 @@ class RemoteDesktopClient:
     def health(self) -> dict[str, Any]:
         return self._request("GET", "/health")
 
+    def app_status(self) -> dict[str, Any]:
+        return self._request("GET", "/app-status")
+
+    def app_logout(self) -> dict[str, Any]:
+        return self._request("POST", "/app-logout")
+
     def desktop_info(self) -> dict[str, Any]:
         return self._request("GET", "/desktop-info")
 
@@ -144,6 +150,33 @@ def _build_closure_remark(base_remark: str, agent_status: str | None) -> str:
     return clean
 
 
+def wait_until_user_logged_out(
+    client: RemoteDesktopClient,
+    *,
+    poll_interval: int = 10,
+    timeout_seconds: int | None = None,
+) -> dict[str, Any]:
+    """Wait until no interactive user is logged into Stock Management System."""
+    status = client.app_status()
+    if not status.get("logged_in"):
+        return status
+
+    _log(
+        f"Desktop app currently has an active logged-in user "
+        f"(state={status.get('state')!r}, windows={status.get('open_windows')}). "
+        f"Waiting for user to log out ..."
+    )
+    deadline = (time.monotonic() + timeout_seconds) if timeout_seconds else None
+    while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("Timed out waiting for user to log out of desktop application.")
+        time.sleep(poll_interval)
+        status = client.app_status()
+        if not status.get("logged_in"):
+            _log(f"Desktop app is now free (state={status.get('state')!r}). Proceeding...")
+            return status
+
+
 def _process_sql_request(
     *,
     selected_row: dict[str, str],
@@ -163,6 +196,8 @@ def _process_sql_request(
     submit_approve: bool,
     headless: bool,
     portal_creds: tuple[str, str, str] | None,
+    wait_for_logout: bool = True,
+    logout_poll_interval: int = 10,
 ) -> dict[str, Any]:
     """Create a desktop user from one SQL Stage 3 row and close UAM via SP or portal."""
     _save_json(OUTPUT_DIR / "last_sql_request.json", selected_row)
@@ -171,6 +206,8 @@ def _process_sql_request(
         default_password=default_password,
         email_domain=email_domain,
     )
+    if wait_for_logout:
+        wait_until_user_logged_out(client, poll_interval=logout_poll_interval)
     _log(f"Creating user {mapped['user_id']!r} ({mapped['user_name']!r}) on desktop agent {agent_url} ...")
     agent_res = client.create_user(**mapped)
     _log(f"Desktop agent response: status={agent_res.get('status')!r}, verified={agent_res.get('verified')}")
@@ -305,6 +342,8 @@ def run_stage3_watch(
     submit_approve: bool = True,
     headless: bool = False,
     portal_creds: tuple[str, str, str] | None = None,
+    wait_for_logout: bool = True,
+    logout_poll_interval: int = 10,
 ) -> list[dict[str, Any]]:
     """Continuously poll SQL Server for Stage 3 pending Creation rows and automate them."""
     processed_outcomes: list[dict[str, Any]] = []
@@ -314,7 +353,7 @@ def run_stage3_watch(
 
     _log(
         f"Starting Stage 3 watcher (category={category!r}, interval={interval_seconds}s, "
-        f"close_method={close_method!r}, approve={submit_approve}) ..."
+        f"close_method={close_method!r}, wait_for_logout={wait_for_logout}, approve={submit_approve}) ..."
     )
     while True:
         cycle += 1
@@ -336,6 +375,14 @@ def run_stage3_watch(
             ]
             if due_rows:
                 _log(f"[Cycle {cycle}] Found {len(due_rows)} Stage 3 pending Creation request(s).")
+                if wait_for_logout and not once:
+                    status = client.app_status()
+                    if status.get("logged_in"):
+                        _log(
+                            f"[Cycle {cycle}] User is logged into desktop app "
+                            f"(windows={status.get('open_windows')}). Waiting for logout..."
+                        )
+                        due_rows = []
             else:
                 _log(f"[Cycle {cycle}] No new Stage 3 pending Creation requests ({len(rows)} cooling down).")
 
@@ -360,6 +407,8 @@ def run_stage3_watch(
                         submit_approve=submit_approve,
                         headless=headless,
                         portal_creds=portal_creds,
+                        wait_for_logout=wait_for_logout,
+                        logout_poll_interval=logout_poll_interval,
                     )
                     processed_outcomes.append(res)
                     print(json.dumps(res, indent=2, ensure_ascii=False), flush=True)
@@ -398,6 +447,8 @@ def main() -> None:
 
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("health", help="Check remote agent connectivity")
+    sub.add_parser("status", help="Check if Stock Management System is running and whether a user is logged in")
+    sub.add_parser("logout", help="Close/log out of Stock Management System on the remote desktop")
     sub.add_parser("info", help="Fetch desktop, session, app, and DB metadata")
     sub.add_parser("users", help="Fetch all users from the desktop app")
     sub.add_parser("fetch-all", help="Fetch desktop info and all users into output/")
@@ -494,6 +545,12 @@ def main() -> None:
         action="store_true",
         help="Fill the ITAdmin UAM fields without clicking Approve",
     )
+    p_create.add_argument(
+        "--no-wait-for-logout",
+        action="store_true",
+        help="Do not wait if a user is currently logged into Stock Management System",
+    )
+    p_create.add_argument("--logout-poll-interval", type=int, default=10)
     # Optional manual overrides (if provided, skips portal fetch unless --sr-no/--request-index)
     p_create.add_argument("--user-id", default="")
     p_create.add_argument("--user-name", default="")
@@ -576,6 +633,12 @@ def main() -> None:
     )
     p_watch.add_argument("--no-approve", action="store_true")
     p_watch.add_argument("--headless", action="store_true")
+    p_watch.add_argument(
+        "--no-wait-for-logout",
+        action="store_true",
+        help="Do not wait if a user is currently logged into Stock Management System",
+    )
+    p_watch.add_argument("--logout-poll-interval", type=int, default=10)
 
     args = parser.parse_args()
 
@@ -630,6 +693,8 @@ def main() -> None:
                 submit_approve=not args.no_approve,
                 headless=args.headless,
                 portal_creds=portal_creds,
+                wait_for_logout=not args.no_wait_for_logout,
+                logout_poll_interval=args.logout_poll_interval,
             )
         except KeyboardInterrupt:
             _log("Watcher stopped by user.")
@@ -701,6 +766,8 @@ def main() -> None:
                 submit_approve=not args.no_approve,
                 headless=args.headless,
                 portal_creds=portal_creds,
+                wait_for_logout=not args.no_wait_for_logout,
+                logout_poll_interval=args.logout_poll_interval,
             )
             print(json.dumps(output_payload, indent=2, ensure_ascii=False))
             return
@@ -798,6 +865,8 @@ def main() -> None:
         if not args.url or not args.api_key:
             raise SystemExit("AGENT_URL and AGENT_API_KEY are required in controller/.env.")
         client = RemoteDesktopClient(base_url=args.url, api_key=args.api_key)
+        if not args.no_wait_for_logout:
+            wait_until_user_logged_out(client, poll_interval=args.logout_poll_interval)
         _log(f"Creating user {mapped['user_id']!r} ({mapped['user_name']!r}) on desktop agent {args.url} ...")
         agent_res = client.create_user(**mapped)
         _log(f"Desktop agent response: status={agent_res.get('status')!r}, verified={agent_res.get('verified')}")
@@ -921,6 +990,10 @@ def main() -> None:
 
     if args.cmd == "health":
         print(json.dumps(client.health(), indent=2))
+    elif args.cmd == "status":
+        print(json.dumps(client.app_status(), indent=2))
+    elif args.cmd == "logout":
+        print(json.dumps(client.app_logout(), indent=2))
     elif args.cmd == "info":
         info = client.desktop_info()
         _save_json(OUTPUT_DIR / "desktop_info.json", info)
@@ -940,6 +1013,8 @@ def main() -> None:
     elif args.cmd == "create-user":
         if not args.user_name or not args.password:
             raise SystemExit("When using manual --user-id, --user-name and --password are also required.")
+        if not args.no_wait_for_logout:
+            wait_until_user_logged_out(client, poll_interval=args.logout_poll_interval)
         res = client.create_user(
             user_id=args.user_id,
             user_name=args.user_name,

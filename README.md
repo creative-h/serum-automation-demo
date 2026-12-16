@@ -6,10 +6,12 @@ Remote desktop automation demo for **Serum** (`serum-automation-demo`). Connects
 
 - **`agent/`** (runs once inside the active interactive RDP session on `FOXIN-PC`):
   - `GET /health` — Connectivity check
+  - `GET /app-status` — Checks whether `StockManagementSystem.exe` is running (`running`, `logged_in`, `state`: `not_running` | `login_screen` | `logged_in`, `open_windows`, `idle_seconds`)
+  - `POST /app-logout` — Cleanly closes/logs out of `StockManagementSystem.exe`
   - `GET /desktop-info` — Machine, RDP session, `StockManagementSystem.exe`, live menu items, and `SMSDB.accdb` metadata
   - `GET /users` — Extracts all users from `User List` (`dataGridView1`)
   - `GET /users/dropdowns` — Reads valid `cmb_Enabled` and `cmb_Role` options
-  - `POST /users` — Creates a new user in `User Master` (`frm_user`), dismisses popups, and verifies the record in `User List`
+  - `POST /users` — Creates a new user in `User Master` (`frm_user`), dismisses popups, verifies in `User List`, and auto-closes the app when `AUTO_LOGOUT_AFTER_TASK=true`
 - **`controller/`** (runs on your local controller machine):
   - `db_client.py` — Queries `Encube_PRD_Server` SQL Server for Stage 3 pending (`approvar_stage = 3 AND approvar_status = 'P'`) Creation rows and closes completed requests via stored procedure `dbo.USP_uamclosure` (remark: `Serum Automation Agent`)
   - `portal_client.py` — Uses Playwright for web portal inspection/approval when `--close-method portal` or `--source general|myrequest` is used
@@ -56,11 +58,13 @@ Remote desktop automation demo for **Serum** (`serum-automation-demo`). Connects
    UAM_CLOSURE_REMARK=Serum Automation Agent
    UAM_CLOSURE_CREATED_BY=auto
    ```
-3. Check agent connectivity and fetch desktop/app details + existing users:
+3. Check agent connectivity, desktop app login status, and fetch existing users:
    ```powershell
    python controller/client.py health
+   python controller/client.py status
    python controller/client.py fetch-all
    ```
+   *(By default, `watch` and `create-user` check `/app-status` first and wait until any logged-in user logs out of `StockManagementSystem.exe` before running automation; pass `--no-wait-for-logout` to bypass.)*
 4. Preview Stage 3 pending **Creation** requests from SQL Server (or from the web portal):
    ```powershell
    python controller/client.py sql-requests

@@ -15,7 +15,9 @@ from agent.stock_automation import (
     capture_error_screenshot,
     create_user,
     extract_users,
+    get_app_status,
     get_dropdown_options,
+    logout_or_close_app,
 )
 
 app = FastAPI(
@@ -61,6 +63,28 @@ def verify_api_key(
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/app-status")
+def app_status(settings: AgentSettings = Depends(verify_api_key)) -> dict[str, Any]:
+    with _UI_LOCK:
+        try:
+            return get_app_status(settings)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail={"error": str(exc)}) from exc
+
+
+@app.post("/app-logout")
+def app_logout(settings: AgentSettings = Depends(verify_api_key)) -> dict[str, Any]:
+    with _UI_LOCK:
+        try:
+            return logout_or_close_app(settings)
+        except Exception as exc:
+            shot = capture_error_screenshot(settings.logs_dir, prefix="app_logout")
+            raise HTTPException(
+                status_code=500,
+                detail={"error": str(exc), "screenshot": shot},
+            ) from exc
 
 
 @app.get("/desktop-info")

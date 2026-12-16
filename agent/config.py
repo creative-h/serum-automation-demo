@@ -28,6 +28,7 @@ class AgentSettings:
     host: str
     port: int
     logs_dir: Path
+    auto_logout_after_task: bool = True
 
     @property
     def app_dir(self) -> Path:
@@ -42,6 +43,7 @@ def load_settings() -> AgentSettings:
     """Load settings from environment variables."""
     logs_dir = BASE_DIR / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
+    auto_logout_raw = os.getenv("AUTO_LOGOUT_AFTER_TASK", "true").strip().lower()
     return AgentSettings(
         api_key=os.getenv("AGENT_API_KEY", "").strip(),
         exe_path=os.getenv("SMS_EXE_PATH", DEFAULT_EXE_PATH).strip(),
@@ -50,4 +52,5 @@ def load_settings() -> AgentSettings:
         host=os.getenv("AGENT_HOST", "0.0.0.0").strip(),
         port=int(os.getenv("AGENT_PORT", "8765")),
         logs_dir=logs_dir,
+        auto_logout_after_task=auto_logout_raw in ("1", "true", "yes", "y"),
     )
